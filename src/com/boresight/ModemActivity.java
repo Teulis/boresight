@@ -25,6 +25,7 @@ public class ModemActivity extends Screen {
     private TextView modValue, cqiValue, rateValue, effValue, evmValue, ceilValue,
             shannonValue, bwValue, sourceNote;
     private TextView aggSummary, aggSource, aggList;
+    private TextView ratValue;
 
     @Override protected String title() { return "MODULATION"; }
 
@@ -90,10 +91,35 @@ public class ModemActivity extends Screen {
                 + "idle SIM slot publishes a placeholder entry with every field zeroed, "
                 + "which is discarded rather than counted as a carrier.");
 
+        // --- what service mode had, and how much of it is actually reachable ---
         LinearLayout tools = pane("Beyond the public API");
+
+        ratValue = kv(tools, "Radio allowed to use", "-");
+        LinearLayout ratRow = actionRow(tools);
+        smallAction(ratRow, "Lock the radio", new Runnable() {
+            @Override public void run() { RatLock.open(ModemActivity.this); }
+        });
+        hint(tools, "Service mode's RAT selector, reached through the public mechanism "
+                  + "underneath it rather than through the dialer. Pinning the radio to "
+                  + "LTE or to 5G keeps a drive comparable with itself: on 5G standalone "
+                  + "this modem returns exactly one cell and no timing advance, so a "
+                  + "stretch that happens to camp on NR produces no neighbours and "
+                  + "nothing for the solver. Needs the privileged backend, because the "
+                  + "commands behind it are gated on the shell uid.");
+        hint(tools, "The band selector has no equivalent. Android exposes no band "
+                  + "selection at any permission level, so locking a band remains a "
+                  + "service-mode-only thing.");
+
+        // Measured, not assumed — and worth saying plainly, because a shortcut that
+        // silently does nothing reads as a broken app rather than a locked phone.
         hint(tools, "Block error rate, per-layer MCS, rank indicator and the real "
-                  + "constellation live in Samsung's service mode, which only the dialer "
-                  + "can open. These two shortcuts go there.");
+                  + "constellation are only in service mode, and these two shortcuts "
+                  + "reach it only where the dialer still intercepts keystrings itself. "
+                  + "Measured across three carrier variants of the same handset "
+                  + "family: one opens them, one opens them and restricts what is "
+                  + "inside, and one forwards the code to the network as USSD and has "
+                  + "it rejected. That is decided by the carrier configuration the SIM "
+                  + "selects, not by the phone, so it can change when the SIM does.");
         LinearLayout row = actionRow(tools);
         smallAction(row, "*#0011#", new Runnable() {
             @Override public void run() { dial("*#0011"); }
@@ -163,6 +189,8 @@ public class ModemActivity extends Screen {
 
     private void refresh() {
         paintAggregation();
+        // Reads a cached value; never runs a command, so it is safe on the refresh tick.
+        if (ratValue != null) ratValue.setText(RatLock.summary(this));
 
         Sampler.Snap snap = Tracker.step(this, sampler);
         Sampler.Cell s = snap.serving;

@@ -158,7 +158,18 @@ public class CellActivity extends Screen {
     private void estimate() {
         LinearLayout box = pane("Tower estimate");
 
-        List<Locate.Point> pts = Locate.pointsFor(store, ident, 2000);
+        // Solve the mast, not the cell.
+        //
+        // A cell is one face of one site on one band. It is only ever heard through that
+        // face's beam, so its sightings lie in a narrow arc, and an arc fixes range well
+        // and bearing not at all. The other faces of the same site cover the rest of the
+        // compass, and the neighbour sightings that arrived with no network cell id —
+        // normally most of the survey — join them once the index has named them.
+        final String site = Site.keyOf(ident);
+        final boolean grouped = Site.isSite(site);
+        List<Locate.Point> pts = grouped
+                ? Locate.pointsForSite(store, site, 20_000)
+                : Locate.pointsFor(store, ident, 2000);
         if (pts.size() < 2) {
             hint(box, "Needs at least two located sightings from different places. Drive "
                     + "the cell with recording on and come back — timing advance readings, "
@@ -171,6 +182,9 @@ public class CellActivity extends Screen {
                 Prefs.real(this, "pl_exponent", 3.0f),
                 true);
 
+        line(box, "Solved as", grouped
+                ? Site.label(site) + "  ·  every cell on the mast"
+                : "this cell alone — no network cell id, so the mast is unknown");
         line(box, "Method", f.method);
         line(box, "Quality", f.quality + " of 100");
         line(box, "Sightings used", f.used
@@ -190,6 +204,8 @@ public class CellActivity extends Screen {
                 "%s  %.0f dBm EIRP,  n=%.2f",
                 f.fitted ? "fitted from timing advance" : "assumed",
                 f.eirpDbm, f.exponent));
+        line(box, "Timing advance step", String.format(Locale.US, "%.1f m   %s",
+                f.taMetres, f.taCalibrated ? "fitted from this survey" : "assumed"));
 
         Location me = MonitorService.lastFix();
         if (me != null) {

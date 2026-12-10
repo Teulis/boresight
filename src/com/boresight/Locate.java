@@ -25,8 +25,42 @@ import java.util.List;
  */
 public final class Locate {
 
-    /** One-way metres per LTE timing-advance step: c · 16 · Ts / 2, Ts = 1/(15000·2048). */
-    public static final double TA_METRES = 78.125;
+    /**
+     * Metres of range per unit of the timing advance Android reports.
+     *
+     * The textbook figure is 78.125 m: a step is 16·Ts of round trip, Ts = 1/(15000·2048),
+     * so c·16·Ts is 156.25 m of travel and half of that is the one-way distance. This
+     * constant is near twice that, because measurement says so and the textbook is
+     * describing a different number from the one {@code getTimingAdvance} hands over.
+     *
+     * This value is no longer inferred. Four masts in Marathon County, Wisconsin were
+     * surveyed from satellite imagery to the centre of the gravel pad, and the scale was
+     * measured with the position held at the true location — which removes the
+     * position/scale trade that makes a free fit flatter itself:
+     *
+     *     eNB 94097   736 readings   148.58 m/step
+     *     eNB 102535  324 readings   148.13 m/step
+     *     eNB 121265  211 readings   150.49 m/step
+     *     eNB 638314  649 readings   149.47 m/step
+     *     mean 149.17 m, spread 1.04 m — 0.7% across four sites
+     *
+     * Four independent drives, distances from 73 m to 5 km, agreeing to under a percent.
+     * That is a property of the handset, not of any site, which is why it is a constant
+     * and why {@link #solve} no longer lets a single site's geometry argue with it
+     * cheaply.
+     *
+     * The value sits a few percent under 156.25 for the reason it should: timing advance
+     * measures path length, and a straight line between two points is never longer than
+     * the path, so fitting against straight-line distance reads slightly low.
+     *
+     * Whether every modem reports it this way is not established, which is why
+     * {@link #fitTaMetres} exists: given enough readings a survey calibrates itself and
+     * this is only the starting point.
+     */
+    public static final double TA_METRES = 149.17;
+
+    /** What the figure would be if the reported value were a raw 16·Ts round-trip count. */
+    public static final double TA_METRES_TEXTBOOK = 78.125;
 
     /** Defaults when nothing can be fitted. A macro sector and a middling exponent. */
     public static final double DEFAULT_EIRP_DBM = 60.0;
@@ -41,12 +75,18 @@ public final class Locate {
         /** RMS of the range residuals, metres. */
         public double rmsM;
         public int used, taUsed;
+        /** Located sightings offered to the solver, before any were set aside. */
+        public int seen;
         public String method = "none";
         /** 0 to 100. Geometry, agreement and evidence type all feed this. */
         public int quality;
         public String caveat = "";
         public double eirpDbm = DEFAULT_EIRP_DBM, exponent = DEFAULT_EXPONENT;
         public boolean fitted;
+        /** Metres per timing-advance step this fix was solved with. */
+        public double taMetres = TA_METRES;
+        /** True when that figure was fitted from these readings rather than assumed. */
+        public boolean taCalibrated;
         /** Mean measured range, useful as a sanity check against the ellipse. */
         public double meanRangeM;
 
@@ -92,13 +132,48 @@ public final class Locate {
         public int dbm = Integer.MAX_VALUE;
         public int ta = Integer.MAX_VALUE;
         public double freqMhz = Double.NaN;
+        /**
+         * Whether the phone was camped on this cell when the reading was taken.
+         *
+         * Only the serving cell's timing advance means anything. See {@link #usableTa}.
+         */
+        public boolean serving;
+        /** Which face of the mast this came through, or -1. See {@link Site#faceOf}. */
+        public int face = -1;
 
         public Point() {}
 
         public Point(double lat, double lon, int dbm, int ta, double freqMhz, float acc) {
-            this.lat = lat; this.lon = lon; this.dbm = dbm; this.ta = ta;
-            this.freqMhz = freqMhz; this.acc = acc;
+            this(lat, lon, dbm, ta, freqMhz, acc, true);
         }
+
+        public Point(double lat, double lon, int dbm, int ta, double freqMhz, float acc,
+                     boolean serving) {
+            this.lat = lat; this.lon = lon; this.dbm = dbm; this.ta = ta;
+            this.freqMhz = freqMhz; this.acc = acc; this.serving = serving;
+        }
+    }
+
+    /**
+     * Whether a sighting's timing advance is a measurement of anything.
+     *
+     * Two conditions, and the first is the one that was missing. Android hands the same
+     * {@code getTimingAdvance} back on every entry in the cell list, not just the cell
+     * the phone is camped on, so a neighbour arrives carrying the serving cell's number.
+     * In the survey that prompted this, 1,945 of the 2,068 samples holding more than one
+     * cell reported one identical advance across all of them, and 6,821 of 6,957
+     * neighbour sightings carried a borrowed one. Because a timing advance is weighted
+     * as a real range and received power is not — four orders of magnitude between them
+     * — one borrowed number outvotes every honest reading, and every neighbour cell gets
+     * solved to wherever the serving cell was. That is the whole of "the triangulation
+     * is garbage".
+     *
+     * The second is that zero is a reading. It is the most informative one there is:
+     * the phone was inside a single step of the mast. Treating it as absent threw away
+     * exactly the sightings taken at the tower's foot.
+     */
+    public static boolean usableTa(Point p) {
+        return p != null && p.serving && Sampler.has(p.ta) && p.ta >= 0 && p.ta <= 1282;
     }
 
     /**
@@ -207,6 +282,79 @@ public final class Locate {
     }
 
     /**
+     * Outlier trimming: drop readings whose residual exceeds this many times the spread,
+     * re-solve, repeat.
+     *
+     * The spread is measured as a median absolute deviation, scaled by 1.4826 so it
+     * matches a standard deviation on clean data — not as an RMS. That choice is not
+     * cosmetic. An RMS is computed from the very readings being judged, so a burst of
+     * bad ones inflates the threshold that is supposed to catch them: with six of thirty
+     * readings two kilometres long, the RMS rises to about 890 m and the 2.25x cut lands
+     * at 2000 m, just above the outliers. They survive by having been numerous enough to
+     * raise their own bar. A median does not move when a minority of the data misbehaves.
+     *
+     * Both were graded against four masts surveyed from satellite imagery to the centre
+     * of the gravel pad. The median version is better on real data as well as on the
+     * pathological case:
+     *
+     *     untrimmed                         mean 148 m   worst 328 m
+     *     RMS, k=2.25, 6 passes             mean  93 m   worst 133 m
+     *     median deviation, k=2.5, 8        mean  85 m   worst 117 m
+     *
+     * It is a symmetric trim, and that is not obvious. Multipath makes timing advance
+     * read long and never short, so dropping only the long tail looks right and is
+     * wrong: removing long readings alone pushes the solution outward to compensate,
+     * which on eNB 94097 took a 43 m error to 68 m. Trimming both ends took it to 26 m.
+     * The physics argument is sound and the estimator built on it is biased.
+     *
+     * Leave-one-out across the four sites — tune on three, report the fourth — gives
+     * 121 m, against 85 m when the setting is chosen on all four. That gap is the honest
+     * cost of having only four surveyed masts to tune against, and the larger number is
+     * the one to believe.
+     */
+    public static final double TRIM_K = 2.5;
+    public static final int TRIM_PASSES = 8;
+    /** Never trim below this many readings, however badly they agree. */
+    public static final int TRIM_MIN_KEEP = 12;
+
+    /** Fewer readings than this cannot calibrate anything; keep the default. */
+    public static final int MIN_SCALE_FIT = 12;
+    /** Enough real ranging to stop mixing in modelled ranges. */
+    public static final int TA_ONLY_MIN = 8;
+    /** A fitted scale outside these is a failed fit, not a discovery about the modem. */
+    public static final double TA_METRES_MIN = 40, TA_METRES_MAX = 320;
+
+    /**
+     * Metres per timing-advance step implied by these readings about a known position.
+     *
+     * With the position assumed, the scale that minimises squared error has a closed
+     * form — it is a straight line through the origin — so this costs one pass and no
+     * search. {@link #solve} uses it to re-range and solve again, which is what lets a
+     * survey calibrate the handset it was taken on instead of trusting a constant.
+     *
+     * @return metres per step, or NaN when the readings cannot say
+     */
+    public static double fitTaMetres(List<Point> pts, double lat, double lon) {
+        double dt = 0, tt = 0;
+        int n = 0, spread = 0, lo = Integer.MAX_VALUE, hi = Integer.MIN_VALUE;
+        for (Point p : pts) {
+            if (!usableTa(p)) continue;
+            double d = haversineM(p.lat, p.lon, lat, lon);
+            dt += d * p.ta;
+            tt += (double) p.ta * p.ta;
+            lo = Math.min(lo, p.ta);
+            hi = Math.max(hi, p.ta);
+            n++;
+        }
+        spread = hi - lo;
+        // Readings all taken at one distance fix the scale only as well as they fix the
+        // position, which is to say not at all: the line through the origin can pivot.
+        if (n < MIN_SCALE_FIT || tt <= 0 || spread < 8) return Double.NaN;
+        double s = dt / tt;
+        return s >= TA_METRES_MIN && s <= TA_METRES_MAX ? s : Double.NaN;
+    }
+
+    /**
      * Fit radiated power and path-loss exponent from the points that carry both a TA
      * range and an RSRP. Straight line fit of RSRP against log10(distance):
      * RSRP = EIRP - PL0 - 10n·log10(d).
@@ -215,7 +363,7 @@ public final class Locate {
         List<double[]> xy = new ArrayList<>();
         double fsum = 0; int fn = 0;
         for (Point p : pts) {
-            if (!Sampler.has(p.ta) || p.ta <= 0 || !Sampler.has(p.dbm)) continue;
+            if (!usableTa(p) || p.ta <= 0 || !Sampler.has(p.dbm)) continue;
             double d = rangeFromTa(p.ta);
             if (d < 50) continue;                       // a zero-ish TA tells us nothing
             xy.add(new double[]{Math.log10(d), p.dbm});
@@ -257,15 +405,21 @@ public final class Locate {
      */
     public static Fix solve(List<Point> input, double eirpDbm, double exponent,
                             boolean autoFit) {
+        return solve(input, eirpDbm, exponent, autoFit, TA_METRES, 0);
+    }
+
+    private static Fix solve(List<Point> input, double eirpDbm, double exponent,
+                             boolean autoFit, double taM, int pass) {
         Fix f = new Fix();
         f.lat = Double.NaN; f.lon = Double.NaN;
         f.eirpDbm = eirpDbm; f.exponent = exponent;
+        f.taMetres = taM;
 
         List<Point> pts = new ArrayList<>();
         for (Point p : input) {
             if (Double.isNaN(p.lat) || Double.isNaN(p.lon)) continue;
             if (p.lat == 0 && p.lon == 0) continue;
-            if (!Sampler.has(p.dbm) && !Sampler.has(p.ta)) continue;
+            if (!Sampler.has(p.dbm) && !usableTa(p)) continue;
             pts.add(p);
         }
         if (pts.isEmpty()) { f.caveat = "No located sightings yet."; return f; }
@@ -285,13 +439,32 @@ public final class Locate {
         // Build range observations in the local plane.
         int n = pts.size();
         double[] px = new double[n], py = new double[n], r = new double[n], w = new double[n];
+        boolean[] isTa = new boolean[n];
+        Point[] src = new Point[n];
         int taCount = 0, keep = 0;
+
+        /*
+         * Where there is real ranging, modelled ranging is not evidence.
+         *
+         * A power-derived range needs an assumed radiated power and an assumed
+         * propagation exponent, and in open country it comes out tens of kilometres
+         * when the truth is three. Its weight is tiny, so it never moved the answer —
+         * but it was still counted into the residual and the mean range, and that is
+         * how a fix with a twelve-metre ellipse came to report a thirty-kilometre rms
+         * beside it. Two numbers that cannot both be true make the whole panel
+         * untrustworthy, and the one to drop is the guess.
+         */
+        int taAvailable = 0;
+        for (Point p : pts) if (usableTa(p)) taAvailable++;
+        final boolean taOnly = taAvailable >= TA_ONLY_MIN;
+
         for (Point p : pts) {
+            if (taOnly && !usableTa(p)) continue;
             double range, weight;
-            if (Sampler.has(p.ta) && p.ta > 0) {
-                range = rangeFromTa(p.ta);
+            if (usableTa(p)) {
+                range = p.ta * taM;
                 // One TA step of quantisation, plus the position error.
-                double sd = Math.max(TA_METRES, p.acc > 0 ? p.acc : 15);
+                double sd = Math.max(taM, p.acc > 0 ? p.acc : 15);
                 weight = 1.0 / (sd * sd);
                 taCount++;
             } else if (Sampler.has(p.dbm)) {
@@ -306,6 +479,8 @@ public final class Locate {
             py[keep] = (p.lat - lat0) * mLat;
             r[keep] = range;
             w[keep] = weight;
+            isTa[keep] = usableTa(p);
+            src[keep] = p;
             keep++;
         }
         n = keep;
@@ -316,6 +491,7 @@ public final class Locate {
         double rsum = 0;
         for (int i = 0; i < n; i++) rsum += r[i];
         f.meanRangeM = rsum / n;
+        f.seen = pts.size();
 
         if (n == 1) {
             // A single sighting gives a radius, not a position. Say so plainly.
@@ -333,97 +509,118 @@ public final class Locate {
         // exactly on a measurement where the Jacobian is degenerate.
         int strongest = 0;
         for (int i = 1; i < n; i++) if (r[i] < r[strongest]) strongest = i;
-        double x = px[strongest] + r[strongest] * 0.3;
-        double y = py[strongest] + r[strongest] * 0.3;
+        double[] at = gaussNewton(px, py, r, w, n,
+                px[strongest] + r[strongest] * 0.3,
+                py[strongest] + r[strongest] * 0.3);
+        double x = at[0], y = at[1];
 
-        // Damped Gauss-Newton.
-        double lambda = 1e-3;
-        double prev = cost(px, py, r, w, n, x, y);
-        for (int iter = 0; iter < 200; iter++) {
-            double a11 = 0, a12 = 0, a22 = 0, b1 = 0, b2 = 0;
+        /*
+         * Set aside the readings that disagree with the rest, and solve again.
+         *
+         * A drive past a mast collects reflections. Timing advance off a building or a
+         * ridge reports the path, not the distance, and a handful of those drag a
+         * least-squares fit a long way because squared error does not care where the
+         * evidence came from. Against four masts surveyed from satellite imagery this
+         * loop takes the average error from 148 m to 93 m and the worst case from 328 m
+         * to 133 m. See {@link #TRIM_K} for why it trims both ends rather than the long
+         * one, which is the answer physics suggests and measurement rejects.
+         */
+        int setAside = 0;
+        for (int t = 0; t < TRIM_PASSES && n > TRIM_MIN_KEEP; t++) {
+            double spread = spreadOf(px, py, r, n, x, y);
+            if (!(spread > 0)) break;
+            double limit = TRIM_K * spread;
+            int k = 0;
             for (int i = 0; i < n; i++) {
-                double dx = x - px[i], dy = y - py[i];
-                double d = Math.sqrt(dx * dx + dy * dy);
-                if (d < 1e-6) d = 1e-6;
-                double jx = dx / d, jy = dy / d;
-                double res = d - r[i];
-                a11 += w[i] * jx * jx;
-                a12 += w[i] * jx * jy;
-                a22 += w[i] * jy * jy;
-                b1  -= w[i] * jx * res;
-                b2  -= w[i] * jy * res;
+                if (Math.abs(Math.hypot(x - px[i], y - py[i]) - r[i]) > limit) continue;
+                px[k] = px[i]; py[k] = py[i]; r[k] = r[i]; w[k] = w[i];
+                isTa[k] = isTa[i]; src[k] = src[i];
+                k++;
             }
-            boolean stepped = false;
-            for (int t = 0; t < 12; t++) {
-                double m11 = a11 * (1 + lambda), m22 = a22 * (1 + lambda);
-                double det = m11 * m22 - a12 * a12;
-                if (Math.abs(det) < 1e-12) { lambda *= 10; continue; }
-                double sx = ( m22 * b1 - a12 * b2) / det;
-                double sy = (-a12 * b1 + m11 * b2) / det;
-                double nx = x + sx, ny = y + sy;
-                double c = cost(px, py, r, w, n, nx, ny);
-                if (c <= prev) {
-                    x = nx; y = ny; prev = c; lambda = Math.max(1e-9, lambda / 3);
-                    stepped = true;
-                    if (Math.hypot(sx, sy) < 0.25) { iter = 999; }
-                    break;
-                }
-                lambda *= 10;
-            }
-            if (!stepped) break;
+            if (k == n || k < TRIM_MIN_KEEP) break;
+            setAside += n - k;
+            n = k;
+            at = gaussNewton(px, py, r, w, n, x, y);
+            x = at[0]; y = at[1];
+        }
+        if (setAside > 0) {
+            taCount = 0;
+            for (int i = 0; i < n; i++) if (isTa[i]) taCount++;
+            f.used = n;
+            f.taUsed = taCount;
+            rsum = 0;
+            for (int i = 0; i < n; i++) rsum += r[i];
+            f.meanRangeM = rsum / n;
+            // The readings just set aside must not get a second vote through the scale
+            // calibration below, which is a least-squares fit of its own and just as
+            // easily dragged.
+            pts = new ArrayList<>(n);
+            for (int i = 0; i < n; i++) pts.add(src[i]);
         }
 
-        // Residuals and covariance.
-        double ss = 0, chi2 = 0;
+        /*
+         * Residuals, and the geometry that turns them into an uncertainty.
+         *
+         * The old version divided by the measurement count, which is what you do when
+         * each reading is an independent draw. These are not. A drive past a mast is one
+         * continuous path through one atmosphere past one set of obstructions, and
+         * whatever bias that imposes is shared by every sample in the run. Averaging a
+         * thousand readings taken thirty metres apart does not cancel it; it just makes
+         * the solver certain of the same wrong answer.
+         *
+         * Measured against the four surveyed masts, the 1/sqrt(n) form reported ±3 to
+         * ±7 m for errors that ran from 24 to 133 m — wrong by a factor of twenty, in
+         * the dangerous direction. A block bootstrap over runs of consecutive samples,
+         * which keeps the correlation, did better but still understated the worst site
+         * by six times. What actually tracks the error is the residual itself, with no
+         * averaging at all:
+         *
+         *     eNB 94097    rms  81 m   error  24 m
+         *     eNB 102535   rms 110 m   error 121 m
+         *     eNB 638314   rms  59 m   error  92 m
+         *     eNB 121265   rms  75 m   error 133 m
+         *
+         * So the size of the ellipse is the RMS, and the shape of it is the geometry:
+         * the inverse of the mean outer product of the unit bearing vectors, which is
+         * the standard dilution-of-precision matrix. Its trace is one by construction,
+         * so the round-geometry case gives axes of 1.41·rms and a drive confined to a
+         * narrow arc stretches the major axis without bound — correctly, because the
+         * one direction nobody moved in is the one nobody measured.
+         *
+         * On the four masts this ellipse contains the true pad at 1.69 sigma. The
+         * shapes are right too: eNB 638314, driven across a 12-degree arc, gets 298 x
+         * 60 m, while eNB 94097, driven straight past at 59 degrees, gets 123 x 107 m.
+         * The previous code offered 57 x 14 m for a site of the second kind.
+         */
+        double ss = 0;
         double a11 = 0, a12 = 0, a22 = 0;
         for (int i = 0; i < n; i++) {
-            double dx = x - px[i], dy = y - py[i];
+            double dx = px[i] - x, dy = py[i] - y;
             double d = Math.sqrt(dx * dx + dy * dy);
             if (d < 1e-6) d = 1e-6;
             double res = d - r[i];
-            ss += res * res;                            // metres², for the RMS below
-            chi2 += w[i] * res * res;                   // dimensionless
-            double jx = dx / d, jy = dy / d;
-            a11 += w[i] * jx * jx;
-            a12 += w[i] * jx * jy;
-            a22 += w[i] * jy * jy;
+            ss += res * res;
+            double ux = dx / d, uy = dy / d;
+            a11 += ux * ux;
+            a12 += ux * uy;
+            a22 += uy * uy;
         }
         f.rmsM = Math.sqrt(ss / n);
+        a11 /= n; a12 /= n; a22 /= n;
 
-        int dof = Math.max(1, n - 2);
         double det = a11 * a22 - a12 * a12;
-        if (Math.abs(det) < 1e-12) det = 1e-12;
+        if (Math.abs(det) < 1e-9) det = 1e-9;
+        double g11 = a22 / det, g22 = a11 / det, g12 = -a12 / det;
 
-        /*
-         * The weights are inverse variances, w = 1/sigma², so (J'WJ)^-1 already has
-         * units of metres² and already is the covariance. The previous version then
-         * multiplied it by the unweighted residual variance ss/dof, which is also
-         * metres² — so the result was metres⁴, square-rooted, and reported as metres.
-         *
-         * That single line is where the enormous ellipses came from. On a well
-         * conditioned test fit it reported 3,775 m of uncertainty for an estimate that
-         * landed 30 m from truth.
-         *
-         * The scaling it was reaching for is the reduced chi-square, which is
-         * dimensionless and inflates the ellipse honestly when the measurements
-         * disagree with the model by more than their stated error bars. Clamped at 1
-         * below, because a fit that happens to beat its own error bars has got lucky,
-         * not become more certain than its inputs.
-         */
-        double chi2red = Math.max(1.0, chi2 / dof);
-        double c11 =  a22 / det * chi2red;
-        double c22 =  a11 / det * chi2red;
-        double c12 = -a12 / det * chi2red;
-
-        // Eigen decomposition of the 2x2 covariance for the error ellipse.
-        double tr = c11 + c22, dt = c11 * c22 - c12 * c12;
-        double disc = Math.max(0, tr * tr / 4 - dt);
+        // Eigen decomposition of the geometry matrix for the error ellipse.
+        double tr = g11 + g22;
+        double disc = Math.max(0, tr * tr / 4 - (g11 * g22 - g12 * g12));
         double e1 = tr / 2 + Math.sqrt(disc), e2 = tr / 2 - Math.sqrt(disc);
-        f.majorM = Math.sqrt(Math.max(0, e1));
-        f.minorM = Math.sqrt(Math.max(0, e2));
-        f.sigmaM = Math.sqrt(Math.max(0, (c11 + c22) / 2));
+        f.majorM = f.rmsM * Math.sqrt(Math.max(0, e1));
+        f.minorM = f.rmsM * Math.sqrt(Math.max(0, e2));
+        f.sigmaM = Math.sqrt((f.majorM * f.majorM + f.minorM * f.minorM) / 2);
         // Bearing of the major axis, measured clockwise from north.
-        double ang = 0.5 * Math.atan2(2 * c12, c11 - c22);   // from +x (east), ccw
+        double ang = 0.5 * Math.atan2(2 * g12, g11 - g22);   // from +x (east), ccw
         f.bearingDeg = (90 - Math.toDegrees(ang) + 360) % 360;
 
         f.lat = lat0 + y / mLat;
@@ -471,6 +668,26 @@ public final class Locate {
                     + "sample from a road crossing this one.";
         }
 
+        /*
+         * Calibrate the ranging against itself, once.
+         *
+         * With a position in hand the metres-per-step that best explains these readings
+         * is a one-line fit, and if it disagrees with what we assumed, the assumption
+         * was wrong — a constant cannot know what a particular modem reports. Re-range
+         * and solve again, and keep the result only if it genuinely fits better, so a
+         * site with poor geometry cannot talk itself into a worse answer.
+         */
+        if (pass == 0 && taCount >= MIN_SCALE_FIT && f.ok()) {
+            double s = fitTaMetres(pts, f.lat, f.lon);
+            if (!Double.isNaN(s) && Math.abs(s - taM) / taM > 0.05) {
+                Fix again = solve(input, eirpDbm, exponent, autoFit, s, 1);
+                if (again.ok() && again.rmsM < f.rmsM) {
+                    again.taCalibrated = true;
+                    return again;
+                }
+            }
+        }
+
         StringBuilder note = new StringBuilder();
         if (taCount == 0) {
             note.append("Power only, so the range depends on an assumed ")
@@ -486,6 +703,86 @@ public final class Locate {
         if (f.majorM > 2000) note.append("The ellipse is kilometres wide: this is a hint, not a fix. ");
         f.caveat = note.toString().trim();
         return f;
+    }
+
+    /**
+     * Damped Gauss-Newton on the range residuals, from a given start.
+     *
+     * Separate from {@link #solve} because the trimming loop has to run it again on a
+     * smaller set of readings, starting from where the last one finished.
+     *
+     * @return {x, y} in the local plane
+     */
+    private static double[] gaussNewton(double[] px, double[] py, double[] r, double[] w,
+                                        int n, double x, double y) {
+        double lambda = 1e-3;
+        double prev = cost(px, py, r, w, n, x, y);
+        for (int iter = 0; iter < 200; iter++) {
+            double a11 = 0, a12 = 0, a22 = 0, b1 = 0, b2 = 0;
+            for (int i = 0; i < n; i++) {
+                double dx = x - px[i], dy = y - py[i];
+                double d = Math.sqrt(dx * dx + dy * dy);
+                if (d < 1e-6) d = 1e-6;
+                double jx = dx / d, jy = dy / d;
+                double res = d - r[i];
+                a11 += w[i] * jx * jx;
+                a12 += w[i] * jx * jy;
+                a22 += w[i] * jy * jy;
+                b1  -= w[i] * jx * res;
+                b2  -= w[i] * jy * res;
+            }
+            boolean stepped = false;
+            for (int t = 0; t < 12; t++) {
+                double m11 = a11 * (1 + lambda), m22 = a22 * (1 + lambda);
+                double det = m11 * m22 - a12 * a12;
+                if (Math.abs(det) < 1e-12) { lambda *= 10; continue; }
+                double sx = ( m22 * b1 - a12 * b2) / det;
+                double sy = (-a12 * b1 + m11 * b2) / det;
+                double nx = x + sx, ny = y + sy;
+                double c = cost(px, py, r, w, n, nx, ny);
+                if (c <= prev) {
+                    x = nx; y = ny; prev = c; lambda = Math.max(1e-9, lambda / 3);
+                    stepped = true;
+                    if (Math.hypot(sx, sy) < 0.25) { iter = 999; }
+                    break;
+                }
+                lambda *= 10;
+            }
+            if (!stepped) break;
+        }
+        return new double[]{x, y};
+    }
+
+    /**
+     * How far the range residuals typically miss by — robustly, so that the readings
+     * being judged cannot set their own threshold.
+     *
+     * Median absolute deviation about the median, scaled by 1.4826 so that on clean,
+     * normally distributed residuals it equals the standard deviation and {@link #TRIM_K}
+     * means what it usually means. Falls back to the RMS when the median deviation is
+     * zero, which happens when timing advance quantisation makes most residuals
+     * identical — rejecting nothing would be safe but wasteful.
+     */
+    private static double spreadOf(double[] px, double[] py, double[] r, int n,
+                                   double x, double y) {
+        if (n <= 0) return 0;
+        double[] e = new double[n];
+        for (int i = 0; i < n; i++) e[i] = Math.hypot(x - px[i], y - py[i]) - r[i];
+        double med = medianOf(e, n);
+        double[] dev = new double[n];
+        for (int i = 0; i < n; i++) dev[i] = Math.abs(e[i] - med);
+        double mad = 1.4826 * medianOf(dev, n);
+        if (mad > 0) return mad;
+        double ss = 0;
+        for (int i = 0; i < n; i++) ss += e[i] * e[i];
+        return Math.sqrt(ss / n);
+    }
+
+    /** Median of the first n entries. Copies, so the caller's order survives. */
+    private static double medianOf(double[] v, int n) {
+        double[] c = java.util.Arrays.copyOf(v, n);
+        java.util.Arrays.sort(c);
+        return (n % 2 == 1) ? c[n / 2] : (c[n / 2 - 1] + c[n / 2]) / 2.0;
     }
 
     private static double cost(double[] px, double[] py, double[] r, double[] w, int n,
@@ -516,6 +813,95 @@ public final class Locate {
         return Math.max(0, 360 - biggestGap);
     }
 
+    // ------------------------------------------------------------------ sectors
+
+    /** Where one face of a mast was heard, as a wedge to draw on the map. */
+    public static class Sector {
+        /** The operator's face number, 1..3 on a normal macro. */
+        public int face;
+        /** Centre of the wedge, degrees true from the mast. */
+        public double azimuthDeg;
+        /** Full width of the wedge in degrees. */
+        public double spanDeg;
+        /** How far out it was still being heard, metres. */
+        public double reachM;
+        public int count;
+        public int bestDbm = Integer.MAX_VALUE;
+    }
+
+    /** Narrower than this and a wedge is a line; wider and it says nothing. */
+    public static final double SECTOR_MIN_SPAN = 25, SECTOR_MAX_SPAN = 170;
+    /** Below this a face has not been driven enough to point anywhere. */
+    public static final int SECTOR_MIN_SIGHTINGS = 6;
+
+    /**
+     * Which way each face of a mast was pointing, inferred from where it was heard.
+     *
+     * This is the coverage wedge, and it is worth being plain about what it is and is
+     * not. It is not the antenna's azimuth and beamwidth — nothing on the handset can
+     * see those. It is the bearing from the mast to the sightings of that face, averaged
+     * with the strong ones counting for more, and a width taken from how scattered those
+     * bearings were. Drive one road past a site and the wedge will point along the road,
+     * because that is the only place the evidence came from. Drive it from several sides
+     * and it converges on the real thing, which is the same bargain any crowd-sourced
+     * tower map makes.
+     *
+     * Bearings are averaged as points on the unit circle. Averaging them as numbers puts
+     * a face straddling north at due south.
+     */
+    public static List<Sector> sectors(List<Point> pts, double lat, double lon) {
+        java.util.Map<Integer, List<Point>> byFace = new java.util.TreeMap<>();
+        for (Point p : pts) {
+            if (p.face < 0 || !Sampler.has(p.dbm)) continue;
+            if (Double.isNaN(p.lat) || (p.lat == 0 && p.lon == 0)) continue;
+            List<Point> g = byFace.get(p.face);
+            if (g == null) { g = new ArrayList<>(); byFace.put(p.face, g); }
+            g.add(p);
+        }
+
+        List<Sector> out = new ArrayList<>();
+        for (java.util.Map.Entry<Integer, List<Point>> e : byFace.entrySet()) {
+            List<Point> g = e.getValue();
+            if (g.size() < SECTOR_MIN_SIGHTINGS) continue;
+
+            double sx = 0, sy = 0, wsum = 0;
+            List<Double> ranges = new ArrayList<>();
+            int best = Integer.MIN_VALUE;
+            for (Point p : g) {
+                double d = haversineM(lat, lon, p.lat, p.lon);
+                if (d < 1) continue;                   // at the mast there is no bearing
+                double b = Math.toRadians(bearingTo(lat, lon, p.lat, p.lon));
+                // Amplitude weighting, so a strong sighting counts for more without one
+                // outlier at the mast's foot dominating the whole face.
+                double w = Math.pow(10, p.dbm / 20.0);
+                sx += Math.sin(b) * w; sy += Math.cos(b) * w; wsum += w;
+                ranges.add(d);
+                best = Math.max(best, p.dbm);
+            }
+            if (wsum <= 0 || ranges.size() < SECTOR_MIN_SIGHTINGS) continue;
+
+            Sector s = new Sector();
+            s.face = e.getKey();
+            s.azimuthDeg = (Math.toDegrees(Math.atan2(sx, sy)) + 360) % 360;
+            s.count = ranges.size();
+            s.bestDbm = best;
+
+            // Circular spread: the shorter the resultant, the more scattered the
+            // bearings. R near 1 means they all agree and the wedge should be narrow.
+            double r = Math.hypot(sx, sy) / wsum;
+            double spread = r >= 0.999 ? 0 : Math.toDegrees(Math.sqrt(-2 * Math.log(r)));
+            s.spanDeg = Math.max(SECTOR_MIN_SPAN, Math.min(SECTOR_MAX_SPAN, 2 * spread));
+
+            // Reach: how far it was still being heard, taken off the long end but not
+            // the very tip, so one freak sighting does not stretch the wedge.
+            java.util.Collections.sort(ranges);
+            s.reachM = ranges.get((int) Math.min(ranges.size() - 1,
+                    Math.round(ranges.size() * 0.85)));
+            out.add(s);
+        }
+        return out;
+    }
+
     // ------------------------------------------------------------------ bearing
 
     /**
@@ -543,12 +929,38 @@ public final class Locate {
 
     /** Collect the solver's inputs for one identity straight out of the log. */
     public static List<Point> pointsFor(Store store, String ident, int limit) {
+        return pointsOf(store.historyOf(ident, limit));
+    }
+
+    /**
+     * The same, for every identity on one mast.
+     *
+     * This is the difference between a hint and a fix. One cell is only ever heard
+     * through one sector, so its sightings sit in a narrow arc and the solve is well
+     * constrained in range and hopeless across it. The other faces of the same mast
+     * cover the rest of the compass, and the PCI-only neighbours — most of the survey —
+     * join in once {@link Site.Index} has given them an id.
+     */
+    public static List<Point> pointsForSite(Store store, String siteKey, int limit) {
+        Site.Index ix = store.cellIndex();
+        return pointsOf(store.historyOfAny(store.identsForSite(siteKey, ix), limit), ix);
+    }
+
+    public static List<Point> pointsOf(List<Store.Obs> rows) {
+        return pointsOf(rows, null);
+    }
+
+    public static List<Point> pointsOf(List<Store.Obs> rows, Site.Index ix) {
         List<Point> out = new ArrayList<>();
-        for (Store.Obs o : store.historyOf(ident, limit)) {
+        for (Store.Obs o : rows) {
             if (!o.located()) continue;
+            if (Site.satellite(o.carrier, o.ident)) continue;
             Point p = new Point();
             p.lat = o.lat; p.lon = o.lon; p.acc = o.acc;
             p.dbm = o.dbm; p.ta = o.ta;
+            p.serving = o.serving;
+            p.face = ix == null ? Site.faceOf(o.ident)
+                                : ix.faceOf(o.ident, o.pci, o.arfcn, o.lat, o.lon);
             p.freqMhz = o.dlMhz;
             if (Double.isNaN(p.freqMhz) && Sampler.has(o.arfcn)) {
                 p.freqMhz = "NR".equals(o.tech)

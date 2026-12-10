@@ -38,8 +38,17 @@ public final class Update {
         public String running = Stamp.VERSION;
         /** Where a person would go to fetch it. */
         public String page;
-        /** True only when latest is both known and different from running. */
+        /** True only when the published release is genuinely later than this build. */
         public boolean newer;
+        /**
+         * True when this build is later than anything published.
+         *
+         * Not a hypothetical. Builds go to the private repository first and the public
+         * one lags behind, so a phone carrying the current build asks a listing that is
+         * two releases old. Before this existed the answer was "Update available:
+         * v…18 has been released. This phone is running …19" — an offer to downgrade.
+         */
+        public boolean ahead;
         /** Why there is no answer, when there is no answer. */
         public String problem;
 
@@ -47,6 +56,7 @@ public final class Update {
             if (problem != null) return problem;
             if (latest == null) return "no release found";
             if (newer) return latest + " is available — you are on " + running;
+            if (ahead) return "ahead of the published " + latest + " — you are on " + running;
             return "up to date — " + running;
         }
     }
@@ -95,7 +105,11 @@ public final class Update {
             JSONObject o = new JSONObject(b.toString());
             r.latest = o.optString("tag_name", null);
             r.page = o.optString("html_url", null);
-            r.newer = r.latest != null && !r.latest.isEmpty() && !sameVersion(r.latest, r.running);
+            if (r.latest != null && !r.latest.isEmpty()) {
+                int cmp = compare(r.latest, r.running);
+                r.newer = cmp > 0;
+                r.ahead = cmp < 0;
+            }
             Logs.i("update", "latest " + r.latest + ", running " + r.running);
             return r;
         } catch (java.net.UnknownHostException e) {
@@ -112,16 +126,51 @@ public final class Update {
     }
 
     /**
-     * Compare a release tag with a build's version name.
+     * Compare a release tag with a build's version name: negative if the tag is older,
+     * zero if they are the same release, positive if the tag is newer.
      *
-     * String equality after dropping a leading "v", rather than parsing the date into
-     * components. The tags are already ordered by their own text and a wrong guess at
-     * the scheme would quietly claim an old build is current, which is the one failure
-     * worth avoiding — being told "update available" when you are current costs a tap.
+     * This used to be an equality test, on the reasoning that any difference meant an
+     * update and the worst case was a wasted tap. That reasoning had the direction
+     * wrong. A published release that is *behind* the running build is the normal case
+     * here — builds land in the private repository first — so "different" meant the
+     * screen offered 2026.11.26.18 to a phone already running 2026.11.26.19.
+     *
+     * Segments are compared as numbers where both sides are numeric, which also fixes
+     * the ordering the old comment assumed was safe: as text, "9" sorts after "18".
+     * A missing trailing segment counts as zero, so 2026.11.26 and 2026.11.26.0 are one
+     * release. Anything non-numeric falls back to a text comparison of that segment.
      */
+    public static int compare(String tag, String running) {
+        if (tag == null && running == null) return 0;
+        if (tag == null) return -1;
+        if (running == null) return 1;
+
+        String[] a = strip(tag).split("\\.");
+        String[] b = strip(running).split("\\.");
+        int n = Math.max(a.length, b.length);
+        for (int i = 0; i < n; i++) {
+            String x = i < a.length ? a[i].trim() : "0";
+            String y = i < b.length ? b[i].trim() : "0";
+            if (x.equals(y)) continue;
+            Long nx = number(x), ny = number(y);
+            int cmp = (nx != null && ny != null)
+                    ? Long.compare(nx, ny)
+                    : x.compareToIgnoreCase(y);
+            if (cmp != 0) return cmp < 0 ? -1 : 1;
+        }
+        return 0;
+    }
+
+    private static Long number(String s) {
+        if (s.isEmpty() || s.length() > 18) return null;
+        for (int i = 0; i < s.length(); i++) {
+            if (!Character.isDigit(s.charAt(i))) return null;
+        }
+        try { return Long.valueOf(s); } catch (NumberFormatException e) { return null; }
+    }
+
     static boolean sameVersion(String tag, String running) {
-        if (tag == null || running == null) return false;
-        return strip(tag).equals(strip(running));
+        return tag != null && running != null && compare(tag, running) == 0;
     }
 
     private static String strip(String s) {

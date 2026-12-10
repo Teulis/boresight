@@ -9,7 +9,10 @@ import android.database.sqlite.SQLiteOpenHelper;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
+import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 
 /**
  * On-device survey log. One row per sighting: what was measured, where we stood when
@@ -825,6 +828,87 @@ public final class Store extends SQLiteOpenHelper {
         Cursor c = getReadableDatabase().query("obs", null, "ident=?",
                 new String[]{ident}, null, null, "ts ASC", String.valueOf(limit));
         List<Obs> out = new ArrayList<>();
+        try { while (c.moveToNext()) out.add(read(c)); } finally { c.close(); }
+        return out;
+    }
+
+    /**
+     * What PCI on what frequency turned out to be what cell, learned from the survey.
+     *
+     * Only sightings that carry a network-issued cell id teach anything, which is why
+     * this groups by identity rather than walking every row: a few hundred rows come
+     * back however long the survey is.
+     */
+    public Site.Index cellIndex() {
+        Site.Index ix = new Site.Index();
+        Cursor c = getReadableDatabase().rawQuery(
+                "SELECT ident, pci, arfcn, AVG(lat), AVG(lon) FROM obs "
+              + "WHERE kind='cell' AND ident IS NOT NULL AND pci IS NOT NULL "
+              + "AND arfcn IS NOT NULL AND lat IS NOT NULL "
+              + "GROUP BY ident, pci, arfcn", null);
+        try {
+            while (c.moveToNext()) {
+                ix.learn(c.getString(0), c.getInt(1), c.getInt(2),
+                         c.getDouble(3), c.getDouble(4));
+            }
+        } finally { c.close(); }
+        return ix;
+    }
+
+    /**
+     * Every identity that belongs to one physical site, the PCI-only ones included.
+     *
+     * The PCI-only identities are the point of this. They are the majority of what a
+     * survey records — the phone is told a full cell id only for the cell it is camped
+     * on — and without the index they stay orphans that can never be grouped or solved.
+     */
+    public List<String> identsForSite(String siteKey, Site.Index ix) {
+        List<String> out = new ArrayList<>();
+        if (siteKey == null) return out;
+        Cursor c = getReadableDatabase().rawQuery(
+                "SELECT ident, MAX(pci), MAX(arfcn), AVG(lat), AVG(lon) FROM obs "
+              + "WHERE kind='cell' AND ident IS NOT NULL GROUP BY ident", null);
+        try {
+            while (c.moveToNext()) {
+                String ident = c.getString(0);
+                double lat = c.isNull(3) ? Double.NaN : c.getDouble(3);
+                double lon = c.isNull(4) ? Double.NaN : c.getDouble(4);
+                int pci = c.isNull(1) ? Integer.MAX_VALUE : c.getInt(1);
+                int arfcn = c.isNull(2) ? Integer.MAX_VALUE : c.getInt(2);
+                if (siteKey.equals(ix.siteOf(ident, pci, arfcn, lat, lon))) out.add(ident);
+            }
+        } finally { c.close(); }
+        return out;
+    }
+
+    /** Which mast each cell identity belongs to, for everything the survey has seen. */
+    public Map<String, String> siteOfIdent(Site.Index ix) {
+        Map<String, String> out = new HashMap<>();
+        Cursor c = getReadableDatabase().rawQuery(
+                "SELECT ident, MAX(pci), MAX(arfcn), AVG(lat), AVG(lon) FROM obs "
+              + "WHERE kind='cell' AND ident IS NOT NULL GROUP BY ident", null);
+        try {
+            while (c.moveToNext()) {
+                String ident = c.getString(0);
+                out.put(ident, ix.siteOf(ident,
+                        c.isNull(1) ? Integer.MAX_VALUE : c.getInt(1),
+                        c.isNull(2) ? Integer.MAX_VALUE : c.getInt(2),
+                        c.isNull(3) ? Double.NaN : c.getDouble(3),
+                        c.isNull(4) ? Double.NaN : c.getDouble(4)));
+            }
+        } finally { c.close(); }
+        return out;
+    }
+
+    /** Readings for several identities at once, oldest first. */
+    public List<Obs> historyOfAny(List<String> idents, int limit) {
+        List<Obs> out = new ArrayList<>();
+        if (idents == null || idents.isEmpty()) return out;
+        StringBuilder in = new StringBuilder();
+        for (int i = 0; i < idents.size(); i++) in.append(i > 0 ? ",?" : "?");
+        Cursor c = getReadableDatabase().query("obs", null,
+                "ident IN (" + in + ")", idents.toArray(new String[0]),
+                null, null, "ts ASC", String.valueOf(limit));
         try { while (c.moveToNext()) out.add(read(c)); } finally { c.close(); }
         return out;
     }

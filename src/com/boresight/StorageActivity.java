@@ -104,6 +104,9 @@ public class StorageActivity extends Screen {
         LinearLayout big = pane("Largest files");
         biggest = th.column(this);
         big.addView(biggest, Theme.wrap());
+        // Say the same thing the map says. A titled box with nothing at all in it
+        // reads as a view that failed to load rather than one waiting to be asked.
+        emptyBiggest();
 
         refreshVolume();
     }
@@ -135,6 +138,7 @@ public class StorageActivity extends Screen {
         map.setNote("scanning…");
         map.setRoot(null);
         biggest.removeAllViews();
+        biggest.addView(th.text(this, "scanning…", 11, skin.inkSecondary));
         progress.setText("starting");
         refreshVolume();
 
@@ -284,9 +288,14 @@ public class StorageActivity extends Screen {
         super.onBackPressed();
     }
 
+    private void emptyBiggest() {
+        biggest.removeAllViews();
+        biggest.addView(th.text(this, "press Scan", 11, skin.inkSecondary));
+    }
+
     private void paintBiggest(TreeNode n) {
         biggest.removeAllViews();
-        if (n == null) return;
+        if (n == null) { emptyBiggest(); return; }
         List<TreeNode> all = new ArrayList<>();
         collectFiles(n, all, 0);
         Collections.sort(all, new Comparator<TreeNode>() {

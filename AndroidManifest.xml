@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="com.boresight"
-    android:versionCode="9"
-    android:versionName="2026.11.26.18">
+    android:versionCode="14"
+    android:versionName="2026.12.09">
 
     <uses-sdk android:minSdkVersion="29" android:targetSdkVersion="35" />
 
@@ -18,6 +18,13 @@
     <uses-permission android:name="android.permission.NEARBY_WIFI_DEVICES" />
     <uses-permission android:name="android.permission.BLUETOOTH_SCAN" />
     <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />
+
+    <!-- The step detector and step counter. These are the only sensors on the phone that
+         keep producing a usable distance once the satellites are gone, which is exactly
+         the walk-test case: inside a building, where the floor plan is known and GNSS is
+         not. Without it the platform refuses both and the Sensors screen can only report
+         them as locked. Nothing is uploaded and no activity type is inferred. -->
+    <uses-permission android:name="android.permission.ACTIVITY_RECOGNITION" />
 
     <!-- The ongoing readout. -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />

@@ -5,11 +5,6 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.graphics.Typeface;
-import android.hardware.GeomagneticField;
-import android.hardware.Sensor;
-import android.hardware.SensorEvent;
-import android.hardware.SensorEventListener;
-import android.hardware.SensorManager;
 import android.location.GnssStatus;
 import android.location.Location;
 import android.location.LocationListener;
@@ -22,8 +17,10 @@ import android.widget.LinearLayout;
 import android.widget.TextView;
 
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 
 /**
@@ -36,13 +33,11 @@ import java.util.Set;
  * The magnetometer is a different matter and is calibrated by motion; see the Sensors
  * screen, and the warning this screen shows when its accuracy drops.
  */
-public class GnssActivity extends Screen implements SensorEventListener {
+public class GnssActivity extends Screen {
 
     private static final String ALL = "All";
 
     private LocationManager lm;
-    private SensorManager sm;
-    private Sensor rotation;
 
     private SkyView sky;
     private SkyView.Bars bars;
@@ -50,32 +45,27 @@ public class GnssActivity extends Screen implements SensorEventListener {
     private FlowLayout chipRow;
 
     private TextView fixValue, satValue, cn0Value, accValue, altValue, speedValue,
-            bearingValue, ttffValue, provValue, constValue, headingValue;
+            bearingValue, ttffValue, provValue, constValue, headingValue, bandsValue;
 
     /** Everything the receiver reports, before the constellation filter. */
     private final List<SkyView.Sat> allSats = new ArrayList<>();
     private final Set<String> families = new LinkedHashSet<>();
+
+    /** The signals actually being tracked, which is not the same as those supported. */
+    private final Set<String> bands = new LinkedHashSet<>();
     private String filter = ALL;
 
     private long startedAt, firstFixAt;
     private Object statusCallback;
 
-    // Compass state. Heading is smoothed on the unit circle, because averaging degrees
-    // across the 359/0 wrap gives nonsense.
-    private final float[] rotMatrix = new float[9];
-    private final float[] orientation = new float[3];
-    private float headingSin, headingCos;
-    private boolean headingSeeded;
-    private float declination;          // magnetic to true, degrees east
-    private int compassAccuracy = -1;
+    /** Shared with the direct-to-cell sky; see {@link Compass}. */
+    private Compass compass;
 
     @Override protected String title() { return "SATELLITES"; }
 
     @Override protected void content() {
         lm = (LocationManager) getSystemService(Context.LOCATION_SERVICE);
-        sm = (SensorManager) getSystemService(Context.SENSOR_SERVICE);
-        rotation = sm.getDefaultSensor(Sensor.TYPE_ROTATION_VECTOR);
-        if (rotation == null) rotation = sm.getDefaultSensor(Sensor.TYPE_GEOMAGNETIC_ROTATION_VECTOR);
+        compass = new Compass(this);
         startedAt = System.currentTimeMillis();
 
         LinearLayout skyBox = pane("Sky view");
@@ -121,6 +111,7 @@ public class GnssActivity extends Screen implements SensorEventListener {
         fixValue     = kv(nums, "Status", "waiting");
         satValue     = kv(nums, "Satellites", "-");
         constValue   = kv(nums, "Constellations", "-");
+        bandsValue   = kv(nums, "Signals", "-");
         headingValue = kv(nums, "Heading", "-");
         cn0Value     = kv(nums, "Best C/N0", "-");
         accValue     = kv(nums, "Accuracy", "-");
@@ -135,6 +126,15 @@ public class GnssActivity extends Screen implements SensorEventListener {
                  + "local declination is added before anything is plotted. Course is "
                  + "different again: it is the direction you are actually travelling, "
                  + "which only means anything while moving.");
+
+        hint(nums, "Signals counts what is locked on each carrier right now, not what "
+                 + "the chip supports. The lower band — L5, E5a, B2a around 1176 MHz — "
+                 + "is the one that makes a fix better than L1 alone: it is wider and "
+                 + "sits in protected spectrum, so multipath bouncing off a building or "
+                 + "a mast arrives differently there and the receiver can throw it out. "
+                 + "It is also the first thing lost under trees or beside a wall, which "
+                 + "is why this reads live. Tap a band chip above to see only those "
+                 + "satellites on the sky and the bars.");
 
         LinearLayout traces = pane("Trends");
         cn0Graph = graph(traces, Skin.CH_SAT, "mean C/N0 dB-Hz", 0, 50, 10, 86);
@@ -198,11 +198,16 @@ public class GnssActivity extends Screen implements SensorEventListener {
         List<String> names = new ArrayList<>();
         names.add(ALL);
         names.addAll(families);
+        // Band chips after the constellations, sharing one filter. The two name spaces
+        // do not collide — no constellation is called L5 — so one string is enough.
+        names.addAll(bands);
         if (!names.contains(filter)) filter = ALL;
 
         for (final String name : names) {
             boolean on = name.equals(filter);
-            int tint = ALL.equals(name) ? skin.accent(Skin.CH_RSRP) : sky.colourFor(name);
+            int tint = ALL.equals(name) ? skin.accent(Skin.CH_RSRP)
+                     : bands.contains(name) ? skin.accent(Skin.CH_FREQ)
+                     : sky.colourFor(name);
             TextView t = th.text(this, name + countSuffix(name), 11,
                     on ? skin.windowFlat() : skin.inkSecondary);
             t.setTypeface(skin.face(false, on ? Typeface.BOLD : Typeface.NORMAL));
@@ -227,17 +232,53 @@ public class GnssActivity extends Screen implements SensorEventListener {
 
     private String countSuffix(String name) {
         int n = 0;
-        for (SkyView.Sat s : allSats) {
-            if (ALL.equals(name) || name.equals(s.constellation)) n++;
-        }
+        for (SkyView.Sat s : allSats) if (matches(name, s)) n++;
         return n == 0 ? "" : "  " + n;
+    }
+
+    /** A chip name selects a satellite by constellation or by the signal it is on. */
+    private boolean matches(String name, SkyView.Sat s) {
+        return ALL.equals(name) || name.equals(s.constellation) || name.equals(s.band);
     }
 
     private List<SkyView.Sat> filtered() {
         if (ALL.equals(filter)) return allSats;
         List<SkyView.Sat> out = new ArrayList<>();
-        for (SkyView.Sat s : allSats) if (filter.equals(s.constellation)) out.add(s);
+        for (SkyView.Sat s : allSats) if (matches(filter, s)) out.add(s);
         return out;
+    }
+
+    /**
+     * What the receiver is tracking right now, band by band.
+     *
+     * Deliberately not read from the platform's advertised capability list. That list
+     * says what the chip can do and never changes; this says what it has a lock on at
+     * this moment, under this sky. The gap between the two is the whole point — a
+     * dual-band phone under heavy canopy loses the lower band first and then quietly
+     * gives single-band accuracy while still calling itself dual-band.
+     */
+    private String signalSummary() {
+        if (allSats.isEmpty()) return "-";
+        Map<String, Integer> count = new LinkedHashMap<>();
+        int lower = 0, labelled = 0;
+        for (SkyView.Sat s : allSats) {
+            if (s.band.isEmpty()) continue;
+            labelled++;
+            Integer prev = count.get(s.band);
+            count.put(s.band, prev == null ? 1 : prev + 1);
+            if (SkyView.lowerBand(s.carrierHz)) lower++;
+        }
+        if (labelled == 0) return "not reported by this receiver";
+
+        StringBuilder b = new StringBuilder();
+        for (Map.Entry<String, Integer> e : count.entrySet()) {
+            if (b.length() > 0) b.append("   ");
+            b.append(e.getKey()).append(' ').append(e.getValue());
+        }
+        b.append(lower > 0
+                ? "      dual-band  (" + lower + " on the lower band)"
+                : "      upper band only");
+        return b.toString();
     }
 
     private int usedNow;
@@ -286,6 +327,7 @@ public class GnssActivity extends Screen implements SensorEventListener {
                 ? String.format(java.util.Locale.US, "%.1f dB-Hz", best) : "-");
         constValue.setText(families.isEmpty() ? "-"
                 : android.text.TextUtils.join(", ", families));
+        bandsValue.setText(signalSummary());
         if (withCn0 > 0) cn0Graph.push(sum / withCn0); else cn0Graph.pushGap();
 
         status(used + " in fix   " + shown.size() + " tracked",
@@ -327,9 +369,11 @@ public class GnssActivity extends Screen implements SensorEventListener {
 
     @Override protected void onResume() {
         super.onResume();
-        if (rotation != null) {
-            sm.registerListener(this, rotation, SensorManager.SENSOR_DELAY_UI);
-        }
+        compass.start(new Compass.Listener() {
+            @Override public void heading(float trueDeg, int accuracy) {
+                onHeading(trueDeg, accuracy);
+            }
+        });
         if (checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION)
                 != PackageManager.PERMISSION_GRANTED) {
             status("location permission needed", "");
@@ -350,7 +394,7 @@ public class GnssActivity extends Screen implements SensorEventListener {
 
     @Override protected void onPause() {
         super.onPause();
-        sm.unregisterListener(this);
+        compass.stop();
         try { lm.removeUpdates(locListener); } catch (Throwable ignored) {}
         if (statusCallback instanceof GnssStatus.Callback) {
             try {
@@ -362,6 +406,7 @@ public class GnssActivity extends Screen implements SensorEventListener {
     private void absorb(GnssStatus s) {
         allSats.clear();
         families.clear();
+        bands.clear();
         for (int i = 0; i < s.getSatelliteCount(); i++) {
             SkyView.Sat sat = new SkyView.Sat();
             sat.svid = s.getSvid(i);
@@ -372,8 +417,18 @@ public class GnssActivity extends Screen implements SensorEventListener {
             sat.usedInFix = s.usedInFix(i);
             sat.hasAlmanac = s.hasAlmanacData(i);
             sat.hasEphemeris = s.hasEphemerisData(i);
+            // Guarded because the frequency comes from the HAL and not every one of
+            // them answers; an older or stripped-down receiver simply reports nothing
+            // here, which is a missing label rather than a missing satellite.
+            try {
+                if (s.hasCarrierFrequencyHz(i)) {
+                    sat.carrierHz = s.getCarrierFrequencyHz(i);
+                    sat.band = SkyView.bandOf(s.getConstellationType(i), sat.carrierHz);
+                }
+            } catch (Throwable ignored) { }
             allSats.add(sat);
             families.add(sat.constellation);
+            if (!sat.band.isEmpty()) bands.add(sat.band);
         }
         rebuildChips();
         apply();
@@ -398,53 +453,19 @@ public class GnssActivity extends Screen implements SensorEventListener {
         }
 
         // A position is what makes the magnetic-to-true correction possible at all.
-        try {
-            GeomagneticField gf = new GeomagneticField((float) l.getLatitude(),
-                    (float) l.getLongitude(), (float) l.getAltitude(), l.getTime());
-            declination = gf.getDeclination();
-        } catch (Throwable ignored) {}
+        compass.setPosition(l);
     }
 
     // ------------------------------------------------------------------ compass
 
-    @Override public void onSensorChanged(SensorEvent e) {
-        if (e.sensor.getType() != Sensor.TYPE_ROTATION_VECTOR
-                && e.sensor.getType() != Sensor.TYPE_GEOMAGNETIC_ROTATION_VECTOR) return;
-
-        SensorManager.getRotationMatrixFromVector(rotMatrix, e.values);
-        SensorManager.getOrientation(rotMatrix, orientation);
-        // Azimuth of the top of the phone, held flat, against magnetic north.
-        float magnetic = (float) Math.toDegrees(orientation[0]);
-        float trueHeading = magnetic + declination;
-
-        // Smooth on the unit circle: averaging degrees across the 359/0 wrap is nonsense.
-        double rad = Math.toRadians(trueHeading);
-        float sin = (float) Math.sin(rad), cos = (float) Math.cos(rad);
-        if (!headingSeeded) {
-            headingSin = sin; headingCos = cos; headingSeeded = true;
-        } else {
-            float a = 0.22f;
-            headingSin += (sin - headingSin) * a;
-            headingCos += (cos - headingCos) * a;
-        }
-        float smoothed = (float) ((Math.toDegrees(Math.atan2(headingSin, headingCos)) + 360) % 360);
-
-        sky.setHeading(smoothed, compassAccuracy);
+    /** Turn the sky to match the phone, and say where it thinks it is pointing. */
+    private void onHeading(float trueDeg, int accuracy) {
+        sky.setHeading(trueDeg, accuracy);
         if (headingValue != null) {
-            String acc = compassAccuracy == SensorManager.SENSOR_STATUS_UNRELIABLE
-                    ? "   unreliable"
-                    : compassAccuracy == SensorManager.SENSOR_STATUS_ACCURACY_LOW
-                        ? "   low accuracy" : "";
-            headingValue.setText(Math.round(smoothed) + "°  " + Locate.compass(smoothed)
-                    + String.format(java.util.Locale.US, "   decl %+.1f°", declination) + acc);
-        }
-    }
-
-    @Override public void onAccuracyChanged(Sensor sensor, int accuracy) {
-        if (sensor.getType() == Sensor.TYPE_ROTATION_VECTOR
-                || sensor.getType() == Sensor.TYPE_GEOMAGNETIC_ROTATION_VECTOR
-                || sensor.getType() == Sensor.TYPE_MAGNETIC_FIELD) {
-            compassAccuracy = accuracy;
+            headingValue.setText(Math.round(trueDeg) + "°  " + Locate.compass(trueDeg)
+                    + String.format(java.util.Locale.US,
+                            "   decl %+.1f°", compass.declination())
+                    + compass.accuracyNote());
         }
     }
 }

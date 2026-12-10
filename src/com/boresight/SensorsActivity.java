@@ -14,7 +14,6 @@ import android.widget.TextView;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
-import java.util.Locale;
 import java.util.Map;
 
 /**
@@ -188,7 +187,13 @@ public class SensorsActivity extends Screen implements SensorEventListener {
         if (perm.startsWith("com.samsung")) {
             note = " — a Samsung signature permission, which no app outside Samsung's "
                  + "own can hold";
-        } else if (perm.endsWith("ACTIVITY_RECOGNITION") || perm.endsWith("BODY_SENSORS")) {
+        } else if (perm.endsWith("ACTIVITY_RECOGNITION")) {
+            // The app does ask for this one now, so reaching here means it was asked
+            // for and refused. Saying "does not ask for" would send someone hunting
+            // through the manifest for a bug that is really a choice they made.
+            note = " — a runtime permission, asked for but not granted; Settings → "
+                 + "Permissions → Physical activity turns these back on";
+        } else if (perm.endsWith("BODY_SENSORS")) {
             note = " — a runtime permission this app does not ask for";
         } else {
             note = "";

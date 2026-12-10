@@ -82,6 +82,20 @@ public final class Prefs {
     public static final String REFRESH_MS     = "refresh_ms";
     public static final String SPARK_ROWS     = "spark_rows";
 
+    // --- radio access technology lock -------------------------------------
+    /**
+     * The allowed-network-types mask as the phone reported it before this app ever
+     * narrowed it, stored as the platform's own name list.
+     *
+     * Written once, the first time the lock screen reads a mask it trusts, and then left
+     * alone — including across a lock, an unlock and a reboot. It is the only record of
+     * what the radio is supposed to look like, so re-reading it while a lock is applied
+     * would overwrite the real original with the narrowed one and strand the user on
+     * LTE with nothing to restore to. Stored as names rather than a number so that a
+     * value written by a build whose table differs can be spotted instead of applied.
+     */
+    public static final String RAT_ORIGINAL   = "rat_original";
+
     // --- notification / widget -------------------------------------------
     public static final String NOTIF_ON       = "notif_on";
     public static final String NOTIF_GRAPH    = "notif_graph";

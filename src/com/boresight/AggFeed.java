@@ -37,12 +37,19 @@ public final class AggFeed {
         if (!sh.privileged()) return;
 
         Agg.privilegedStarted();
+        // Which SIM slot the answer should come from. The dump carries a block per
+        // slot and this phone is DSDS, so with two SIMs in service "whichever block
+        // has more carriers" would happily report the other SIM's band and PCI as the
+        // serving cell's. Resolved here rather than in Agg, which stays free of
+        // Android so it can be tested on a desktop.
+        final int slot = activeSlot(c);
         if (pool == null) pool = Executors.newSingleThreadExecutor();
         pool.execute(new Runnable() {
             @Override public void run() {
                 try {
                     Shell.Result r = sh.exec("dumpsys telephony.registry", 8);
-                    Agg.offerPrivileged(Agg.parsePhysicalChannels(r == null ? null : r.out));
+                    Agg.offerPrivileged(
+                            Agg.parsePhysicalChannels(r == null ? null : r.out, slot));
                 } catch (Throwable e) {
                     // A backend that goes away mid-read is a reason to fall back to the
                     // unprivileged sources, not to lose the screen.
@@ -50,5 +57,26 @@ public final class AggFeed {
                 }
             }
         });
+    }
+
+    /**
+     * The slot carrying data right now, or -1 when it cannot be worked out.
+     *
+     * getSlotIndex is public and needs no permission, unlike almost everything else
+     * about a subscription. -1 means the parser keeps its old behaviour rather than
+     * guessing at a slot number, which on a single-SIM phone is the right answer
+     * anyway: there is only one non-empty block.
+     */
+    static int activeSlot(Context c) {
+        try {
+            int sub = android.telephony.SubscriptionManager.getDefaultDataSubscriptionId();
+            if (sub == android.telephony.SubscriptionManager.INVALID_SUBSCRIPTION_ID) {
+                return -1;
+            }
+            int slot = android.telephony.SubscriptionManager.getSlotIndex(sub);
+            return slot < 0 ? -1 : slot;
+        } catch (Throwable t) {
+            return -1;
+        }
     }
 }

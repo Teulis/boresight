@@ -97,13 +97,25 @@ public class TileMapView extends View {
         public int colour;
         public String label;
         public Object tag;
+        /** Where each face of the mast was heard. May be null. */
+        public List<Wedge> sectors;
+    }
+
+    /** One face of a mast, as the area it was heard over. */
+    public static class Wedge {
+        public double azimuthDeg, spanDeg, reachM;
+        public int face;
+        public int colour;
+        public String label;
     }
 
     private final List<Mark> marks = new ArrayList<>();
     private final List<Fix> fixes = new ArrayList<>();
+    private Object selectedFix;
     private final List<double[]> track = new ArrayList<>();
     private double meLat = Double.NaN, meLon = Double.NaN, meBearing = Double.NaN;
     private float meAccuracy;
+    private long meAgeMs;
 
     public interface OnPick { void picked(Object tag, double lat, double lon); }
     private OnPick picker;
@@ -216,9 +228,32 @@ public class TileMapView extends View {
     public boolean isCentred() { return centred; }
 
     public void setMe(double lat, double lon, float accuracy, double bearing) {
+        setMe(lat, lon, accuracy, bearing, 0);
+    }
+
+    /**
+     * @param ageMs how old the fix is. A stale one is drawn differently on purpose:
+     *              indoors with the recorder stopped, the newest position the platform
+     *              will hand over can be from hours ago, and drawn as a live dot it
+     *              says "you are here" about somewhere you left.
+     */
+    public void setMe(double lat, double lon, float accuracy, double bearing, long ageMs) {
         meLat = lat; meLon = lon; meAccuracy = accuracy; meBearing = bearing;
+        meAgeMs = ageMs;
         if (!centred && !Double.isNaN(lat)) centre(lat, lon);
         invalidate();
+    }
+
+    /** Past this a position marker stops claiming to be where you are now. */
+    public static final long STALE_FIX_MS = 150_000;
+
+    /** A rough age, short enough to sit under a dot. */
+    static String since(long ms) {
+        long min = ms / 60_000;
+        if (min < 60) return min + " min";
+        long h = min / 60;
+        if (h < 48) return h + " h";
+        return (h / 24) + " d";
     }
 
     /** Whether a position for this phone has been supplied at all. */
@@ -235,6 +270,22 @@ public class TileMapView extends View {
         if (f != null) fixes.addAll(f);
         invalidate();
     }
+
+    /**
+     * Which mast's sector wedges to draw, by its {@link Fix#tag}; null for none.
+     *
+     * Drawn for one mast at a time on purpose. Every wedge reaches kilometres, so a
+     * dozen masts' worth overlap into a wash that hides both the basemap and the
+     * sightings, and the question a wedge answers — which way is this face pointing —
+     * is always asked about one tower.
+     */
+    public void setSelectedFix(Object tag) {
+        if (selectedFix == tag || (selectedFix != null && selectedFix.equals(tag))) return;
+        selectedFix = tag;
+        invalidate();
+    }
+
+    public Object selectedFix() { return selectedFix; }
 
     public void setTrack(List<double[]> pts) {
         track.clear();
@@ -638,6 +689,48 @@ public class TileMapView extends View {
         for (Fix f : fixes) {
             float x = screenX(f.lon), y = screenY(f.lat);
 
+            /*
+             * The sector wedges, under everything else so the mast stays readable.
+             *
+             * drawArc measures from three o'clock and turns clockwise, while a bearing
+             * is measured from twelve and turns the same way, so the start angle is the
+             * bearing less ninety. Drawn as a filled pie slice rather than an outline,
+             * because three overlapping outlines on one mast is unreadable at any zoom.
+             */
+            boolean picked = selectedFix != null && selectedFix.equals(f.tag);
+            if (picked && f.sectors != null) {
+                for (Wedge w : f.sectors) {
+                    float rr = (float) (w.reachM / mpp);
+                    if (rr < th.dpf(10)) continue;          // too small to mean anything
+                    rr = Math.min(rr, Math.max(getWidth(), getHeight()) * 1.5f);
+                    RectF box = new RectF(x - rr, y - rr, x + rr, y + rr);
+                    float start = (float) (w.azimuthDeg - w.spanDeg / 2 - 90);
+                    pFill.setColor(Skin.alpha(w.colour, 0.17f));
+                    cv.drawArc(box, start, (float) w.spanDeg, true, pFill);
+                    pGrid.setColor(Skin.alpha(w.colour, 0.85f));
+                    pGrid.setStrokeWidth(th.dpf(1.6f));
+                    cv.drawArc(box, start, (float) w.spanDeg, true, pGrid);
+
+                    // Name the face out along its own centre line, so three wedges from
+                    // one mast can be told apart without counting round from north.
+                    if (w.label != null && !w.label.isEmpty()) {
+                        double mid = Math.toRadians(w.azimuthDeg);
+                        float lx = x + (float) (Math.sin(mid) * rr * 0.72);
+                        float ly = y - (float) (Math.cos(mid) * rr * 0.72);
+                        pText.setTextSize(th.sp(10));
+                        pText.setTypeface(skin.face(true, Typeface.BOLD));
+                        float tw = pText.measureText(w.label);
+                        pFill.setColor(Skin.alpha(skin.tileFlat(), 0.85f));
+                        cv.drawRoundRect(new RectF(lx - tw / 2 - th.dpf(3),
+                                ly - pText.getTextSize(), lx + tw / 2 + th.dpf(3),
+                                ly + th.dpf(3)), th.dpf(3), th.dpf(3), pFill);
+                        pText.setColor(w.colour);
+                        cv.drawText(w.label, lx - tw / 2, ly, pText);
+                        pText.setTypeface(Typeface.MONOSPACE);
+                    }
+                }
+            }
+
             // Uncertainty ellipse, oriented by the major axis bearing.
             float a = (float) (f.majorM / mpp), b = (float) (f.minorM / mpp);
             a = Math.max(a, th.dpf(4));
@@ -686,19 +779,40 @@ public class TileMapView extends View {
         float x = screenX(meLon), y = screenY(meLat);
         double mpp = metresPerPixel();
 
+        // A fix the platform handed over from some time ago is still the best guess
+        // available, but it is not a live position and must not look like one.
+        boolean stale = meAgeMs > STALE_FIX_MS;
+        int tint = stale ? skin.inkSecondary : skin.accent(Skin.CH_RSRP);
+
         if (meAccuracy > 0) {
             float r = (float) (meAccuracy / mpp);
             if (r > th.dpf(3)) {
-                pFill.setColor(Skin.alpha(skin.accent(Skin.CH_RSRP), 0.14f));
+                pFill.setColor(Skin.alpha(tint, stale ? 0.07f : 0.14f));
                 cv.drawCircle(x, y, r, pFill);
-                pGrid.setColor(Skin.alpha(skin.accent(Skin.CH_RSRP), 0.5f));
+                pGrid.setColor(Skin.alpha(tint, stale ? 0.3f : 0.5f));
                 pGrid.setStrokeWidth(th.dpf(1));
                 cv.drawCircle(x, y, r, pGrid);
             }
         }
+        if (stale) {
+            // Hollow, so it reads as a memory of a position rather than a position.
+            pGrid.setColor(tint);
+            pGrid.setStrokeWidth(th.dpf(2));
+            cv.drawCircle(x, y, th.dpf(5.5f), pGrid);
+            String age = "fix " + since(meAgeMs) + " old";
+            pText.setTextSize(th.sp(9));
+            float tw = pText.measureText(age);
+            pFill.setColor(Skin.alpha(skin.tileFlat(), 0.85f));
+            cv.drawRoundRect(new RectF(x - tw / 2 - th.dpf(3), y + th.dpf(8),
+                    x + tw / 2 + th.dpf(3), y + th.dpf(10) + pText.getTextSize()),
+                    th.dpf(3), th.dpf(3), pFill);
+            pText.setColor(tint);
+            cv.drawText(age, x - tw / 2, y + th.dpf(9) + pText.getTextSize(), pText);
+            return;
+        }
         pMark.setColor(0xFFFFFFFF);
         cv.drawCircle(x, y, th.dpf(6), pMark);
-        pMark.setColor(skin.accent(Skin.CH_RSRP));
+        pMark.setColor(tint);
         cv.drawCircle(x, y, th.dpf(4.4f), pMark);
 
         if (!Double.isNaN(meBearing)) {
@@ -768,6 +882,25 @@ public class TileMapView extends View {
             new java.util.concurrent.ConcurrentHashMap<>();
     private static final long RETRY_AFTER_MS = 5 * 60 * 1000;
 
+    /** How stale a tile's modification time may get before a cache hit rewrites it. */
+    private static final long TOUCH_AFTER_MS = 60 * 60 * 1000;
+
+    /** The budget the cache is kept under. Also quoted to the user in the cache sheet. */
+    public static final long CACHE_BUDGET = 400L * 1024 * 1024;
+
+    /**
+     * Tiles fetched since the cache was last measured.
+     *
+     * The budget used to be applied only after an offline download, so a phone that
+     * never used that feature had no bound at all — ordinary panning fetches tiles the
+     * same way and nothing ever counted them. Observed at 73 MB on a survey phone,
+     * growing. Checking on a fixed count rather than on every tile keeps the directory
+     * listing, which is the expensive part, rare.
+     */
+    private final java.util.concurrent.atomic.AtomicInteger sinceTrim =
+            new java.util.concurrent.atomic.AtomicInteger();
+    private static final int TRIM_EVERY = 300;
+
     private Bitmap tile(int z, int x, int y) {
         String key = z + "/" + x + "/" + y;
         Bitmap b = mem.get(key);
@@ -780,7 +913,14 @@ public class TileMapView extends View {
                 if (d != null) {
                     mem.put(key, d);
                     // Touch it, so trimCache keeps what is actually being looked at.
-                    f.setLastModified(System.currentTimeMillis());
+                    //
+                    // Only when the stamp is already stale. This runs on every disk hit,
+                    // and panning produces dozens a second: writing the mtime each time
+                    // is a filesystem write per tile per redraw to record a fact that
+                    // has not changed. An hour's resolution is far finer than a cache
+                    // budget measured in months of surveying needs.
+                    long now = System.currentTimeMillis();
+                    if (now - f.lastModified() > TOUCH_AFTER_MS) f.setLastModified(now);
                     return d;
                 }
             } catch (Throwable ignored) {}
@@ -878,7 +1018,8 @@ public class TileMapView extends View {
                     // using the service and abusing it.
                     try { Thread.sleep(120); } catch (InterruptedException e) { break; }
                 }
-                trimCache(400L * 1024 * 1024);
+                trimCache(CACHE_BUDGET);
+                sinceTrim.set(0);
                 final int d = done, b = bad, tt = total;
                 final boolean cancelled = cancelPrefetch;
                 prefetching = false;
@@ -968,6 +1109,13 @@ public class TileMapView extends View {
                         post(new Runnable() { @Override public void run() { invalidate(); } });
                     }
                     failed.remove(key);
+
+                    // Already on a background thread, and the prefetch path has its own
+                    // call, so browsing is the only way in here.
+                    if (sinceTrim.incrementAndGet() >= TRIM_EVERY) {
+                        sinceTrim.set(0);
+                        trimCache(CACHE_BUDGET);
+                    }
                 } catch (Throwable t) {
                     failed.put(key, System.currentTimeMillis());
                 } finally {

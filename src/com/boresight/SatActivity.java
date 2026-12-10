@@ -31,7 +31,7 @@ import java.util.concurrent.Executors;
  * narrow it to a single object, and the cell identity to satellite mapping falls out of
  * your own data.
  */
-public class SatActivity extends Screen implements android.hardware.SensorEventListener {
+public class SatActivity extends Screen {
 
     /** Direct-to-cell works at high elevation; below this the link is not realistic. */
     private static final double MIN_ELEVATION = 20.0;
@@ -50,15 +50,10 @@ public class SatActivity extends Screen implements android.hardware.SensorEventL
 
     private double obsLat = Double.NaN, obsLon, obsAltKm;
 
-    // Compass, so the sky can be turned to match where the phone is pointing.
-    private android.hardware.SensorManager sensors;
-    private android.hardware.Sensor rotation;
-    private final float[] rotMatrix = new float[9];
-    private final float[] orientation = new float[3];
-    private float headingSin, headingCos;
-    private boolean headingSeeded;
-    private float declination;
-    private int compassAccuracy = -1;
+    // Compass, so the sky can be turned to match where the phone is pointing. Shared
+    // with the GNSS screen: this screen's own copy asked only for the gyro-backed
+    // rotation vector, so on a handset without one the sky never turned.
+    private Compass compass;
 
     @Override protected String title() { return "DIRECT TO CELL"; }
 
@@ -66,8 +61,7 @@ public class SatActivity extends Screen implements android.hardware.SensorEventL
         tles = new Tles(this);
         sampler = new Sampler(this);
         worker = Executors.newSingleThreadExecutor();
-        sensors = (android.hardware.SensorManager) getSystemService(Context.SENSOR_SERVICE);
-        rotation = sensors.getDefaultSensor(android.hardware.Sensor.TYPE_ROTATION_VECTOR);
+        compass = new Compass(this);
 
         LinearLayout head = pane("Element set");
         elementsLine = kv(head, "Elements", "checking");
@@ -120,6 +114,9 @@ public class SatActivity extends Screen implements android.hardware.SensorEventL
         LinearLayout passes = pane("Next passes");
         passBox = th.column(this);
         passes.addView(passBox, Theme.wrap());
+        // A titled box with nothing in it looks like a view that failed, not one with
+        // nothing to say yet. The sky above it already says "waiting for satellites".
+        passBox.addView(note("Nothing to predict until an element set is loaded."));
 
         reload();
     }
@@ -127,10 +124,11 @@ public class SatActivity extends Screen implements android.hardware.SensorEventL
     @Override protected void onResume() {
         super.onResume();
         running = true;
-        if (rotation != null) {
-            sensors.registerListener(this, rotation,
-                    android.hardware.SensorManager.SENSOR_DELAY_UI);
-        }
+        compass.start(new Compass.Listener() {
+            @Override public void heading(float trueDeg, int accuracy) {
+                sky.setHeading(trueDeg, accuracy);
+            }
+        });
         fixObserver();
         tick();
     }
@@ -138,29 +136,8 @@ public class SatActivity extends Screen implements android.hardware.SensorEventL
     @Override protected void onPause() {
         super.onPause();
         running = false;
-        sensors.unregisterListener(this);
+        compass.stop();
         ui.removeCallbacksAndMessages(null);
-    }
-
-    @Override public void onSensorChanged(android.hardware.SensorEvent e) {
-        if (e.sensor.getType() != android.hardware.Sensor.TYPE_ROTATION_VECTOR) return;
-        android.hardware.SensorManager.getRotationMatrixFromVector(rotMatrix, e.values);
-        android.hardware.SensorManager.getOrientation(rotMatrix, orientation);
-        // Satellite azimuths are against true north; the sensor reports magnetic.
-        float trueHeading = (float) Math.toDegrees(orientation[0]) + declination;
-        double rad = Math.toRadians(trueHeading);
-        float sn = (float) Math.sin(rad), cs = (float) Math.cos(rad);
-        if (!headingSeeded) { headingSin = sn; headingCos = cs; headingSeeded = true; }
-        else {
-            headingSin += (sn - headingSin) * 0.22f;
-            headingCos += (cs - headingCos) * 0.22f;
-        }
-        float smoothed = (float) ((Math.toDegrees(Math.atan2(headingSin, headingCos)) + 360) % 360);
-        sky.setHeading(smoothed, compassAccuracy);
-    }
-
-    @Override public void onAccuracyChanged(android.hardware.Sensor s, int accuracy) {
-        compassAccuracy = accuracy;
     }
 
     private void tick() {
@@ -228,11 +205,7 @@ public class SatActivity extends Screen implements android.hardware.SensorEventL
             obsLat = l.getLatitude();
             obsLon = l.getLongitude();
             obsAltKm = l.hasAltitude() ? l.getAltitude() / 1000.0 : 0;
-            try {
-                android.hardware.GeomagneticField gf = new android.hardware.GeomagneticField(
-                        (float) obsLat, (float) obsLon, (float) l.getAltitude(), l.getTime());
-                declination = gf.getDeclination();
-            } catch (Throwable ignored) {}
+            compass.setPosition(l);
         }
     }
 
@@ -361,7 +334,10 @@ public class SatActivity extends Screen implements android.hardware.SensorEventL
 
     private void paintPasses(double jd, List<Tles.Sighting> up) {
         passBox.removeAllViews();
-        if (up.isEmpty()) return;
+        if (up.isEmpty()) {
+            passBox.addView(note("Nothing above the horizon to predict from."));
+            return;
+        }
 
         // Predicting for the whole set is wasteful; the ones already in view, plus the
         // best few, are what matters in the next hour.

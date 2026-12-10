@@ -21,6 +21,7 @@ public class AggTest {
         contextIdsDoNotConfuseTheBrackets();
         unsetNumericsReadAsUnknown();
         idleSlotStubIsNotACarrier();
+        theRightSimWins();
         junkIsEmptyNotCrash();
 
         if (failed > 0) {
@@ -139,6 +140,66 @@ public class AggTest {
         "mPhysicalChannelConfigs=[{mConnectionStatus=PrimaryServing,"
       + "mCellBandwidthDownlinkKhz=15000,mNetworkType=LTE_CA,mContextIds=[8, 9],"
       + "mPhysicalCellId=150,mBand=66}]";
+
+    /**
+     * Two SIMs, both in service, and the one carrying data has fewer carriers.
+     *
+     * "Richest list wins" was only ever correct because the second slot was idle and
+     * reported nothing. With two live SIMs it silently attributes the other SIM's
+     * band, PCI and bandwidth to the serving cell — on a DSDS handset, a wrong number
+     * presented with complete confidence. These assert the slot, not the size.
+     */
+    private static void theRightSimWins() {
+        System.out.println("\n-- two live SIMs --");
+
+        // Slot 0 carries one carrier on B12. Slot 1 carries two on B66.
+        String both =
+            "  Phone Id=0\n"
+          + "  mPhysicalChannelConfigs=[{mConnectionStatus=PrimaryServing,"
+          + "mCellBandwidthDownlinkKhz=10000,mNetworkType=LTE,mContextIds=[1],"
+          + "mPhysicalCellId=108,mBand=12,mDownlinkChannelNumber=5110}]\n"
+          + "  Phone Id=1\n"
+          + "  mPhysicalChannelConfigs=[{mConnectionStatus=PrimaryServing,"
+          + "mCellBandwidthDownlinkKhz=15000,mNetworkType=LTE_CA,mContextIds=[2],"
+          + "mPhysicalCellId=75,mBand=66,mDownlinkChannelNumber=66786}, "
+          + "{mConnectionStatus=SecondaryServing,mCellBandwidthDownlinkKhz=20000,"
+          + "mNetworkType=LTE_CA,mContextIds=[2],mPhysicalCellId=150,mBand=66,"
+          + "mDownlinkChannelNumber=66786}]\n";
+
+        List<Agg.Cc> slot0 = Agg.parsePhysicalChannels(both, 0);
+        ok("slot 0 gives slot 0's single carrier", slot0.size() == 1);
+        ok("and it is band 12, not the busier SIM's 66",
+                slot0.size() == 1 && slot0.get(0).band == 12);
+
+        List<Agg.Cc> slot1 = Agg.parsePhysicalChannels(both, 1);
+        ok("slot 1 gives both of its carriers", slot1.size() == 2);
+        ok("and they are band 66",
+                slot1.size() == 2 && slot1.get(0).band == 66);
+
+        // No preference keeps the old behaviour, which is what a single-SIM phone and
+        // every existing caller rely on.
+        ok("no preference still takes the richest",
+                Agg.parsePhysicalChannels(both).size() == 2);
+        ok("the one-argument form agrees",
+                Agg.parsePhysicalChannels(both, -1).size() == 2);
+
+        // An asked-for slot that is idle or absent must not yield nothing: an old
+        // reading beats a blank screen, and the fallback is the previous behaviour.
+        String oneIdle =
+            "  Phone Id=0\n  mPhysicalChannelConfigs=[]\n"
+          + "  Phone Id=1\n"
+          + "  mPhysicalChannelConfigs=[{mConnectionStatus=PrimaryServing,"
+          + "mCellBandwidthDownlinkKhz=15000,mNetworkType=LTE,mContextIds=[2],"
+          + "mPhysicalCellId=75,mBand=66,mDownlinkChannelNumber=66786}]\n";
+        ok("an idle preferred slot falls back rather than going blank",
+                Agg.parsePhysicalChannels(oneIdle, 0).size() == 1);
+        ok("a slot number that is not in the dump falls back too",
+                Agg.parsePhysicalChannels(both, 7).size() == 2);
+
+        // The heading is the only thing trusted to identify a slot.
+        ok("a dump with no headings still parses",
+                Agg.parsePhysicalChannels(REAL, 0).size() == 3);
+    }
 
     private static void junkIsEmptyNotCrash() {
         System.out.println("\n-- malformed input --");

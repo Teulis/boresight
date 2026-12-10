@@ -411,12 +411,16 @@ public class Drawer extends FrameLayout {
                 "Which Starlink is overhead right now"},
 
         {"Network tools",      true,  false,  true},
+        // The console first: it is the shell and it carries the network tools as
+        // commands, so it is the one entry that reaches most of this group. It used to
+        // be hidden in the DAS view, which left ping and traceroute behind a view
+        // switch on exactly the days they are wanted.
+        {"Console",            true,  false,  true,  ConsoleActivity.class,
+                "A shell, plus trace, scan and facts as commands"},
         {"Net tools",          true,  false,  true,  NetToolsActivity.class,
-                "Ping, traceroute, port scan, link facts"},
+                "The same probes, with the round trip graphed"},
         {"SSH",                true,  false,  true,  SshActivity.class,
                 "Log into network devices and move files"},
-        {"Console",            false, false,  true,  ConsoleActivity.class,
-                "Run shell commands, see what is permitted"},
 
         // What the phone itself is doing.
         {"This phone",         false, true,   true},
@@ -437,6 +441,21 @@ public class Drawer extends FrameLayout {
         {"Device",             false, false,  true,  DeviceActivity.class,
                 "Security, OTA blocking and package control"},
     };
+    /**
+     * The screens that sit below the divider, in every profile.
+     *
+     * They are a list rather than four calls at the end of buildMenu because they were
+     * four calls at the end of buildMenu, which meant the search never saw them: typing
+     * "sync" printed {@code Nothing called "sync"} and then, three rows further down,
+     * a row labelled Sync. The message even claimed search covered every screen.
+     */
+    private static final Object[][] FOOTER = {
+            {"Sync",     "Send and retrieve the survey between devices", SyncActivity.class},
+            {"Settings", "Skin, privacy, retention, export",             SettingsActivity.class},
+            {"About",    "Version, credits and what leaves this phone",  AboutActivity.class},
+            {"Log",      "What the app did, and checking for an update", LogActivity.class},
+    };
+
     /** What the user has typed into the filter, if anything. */
     private String query = "";
     /**
@@ -522,6 +541,22 @@ public class Drawer extends FrameLayout {
             hits++;
         }
 
+        // The footer is searched on the same terms, and counted before the verdict —
+        // otherwise "no match" gets printed above the row the user was looking for.
+        final java.util.List<Object[]> footer = new java.util.ArrayList<>();
+        for (Object[] f : FOOTER) {
+            if (!searching || matches(q, (String) f[0], (String) f[1], null)) footer.add(f);
+        }
+        // The two actions down there are findable too: "backend" and "profile" are
+        // things people look for by name.
+        final boolean viewHit = !searching
+                || matches(q, "View profile " + viewName(view), viewNote(view), null);
+        final boolean backendHit = !searching
+                || matches(q, "Privileged backend", Backend.summary(a), null);
+        if (searching) {
+            hits += footer.size() + (viewHit ? 1 : 0) + (backendHit ? 1 : 0);
+        }
+
         if (searching && hits == 0) {
             caption("No match");
             item("Nothing called \"" + query.trim() + "\"",
@@ -557,31 +592,35 @@ public class Drawer extends FrameLayout {
             screen("Signal", "Serving cell, neighbours and traces", MainActivity.class);
         }
 
-        divider();
+        if (viewHit || backendHit || !footer.isEmpty()) divider();
+
         // The profile switch moved below the list. It is the answer to "where did that
         // screen go", but search answers that better and the switch was taking the
         // most valuable line on the screen to say something most sessions never need.
-        item("View: " + viewName(view), viewNote(view), false, new Runnable() {
-            @Override public void run() { chooseView(a); }
-        });
+        if (viewHit) {
+            item("View: " + viewName(view), viewNote(view), false, new Runnable() {
+                @Override public void run() { chooseView(a); }
+            });
+        }
         // In the drawer rather than buried in Console, and in every view. The Console
         // and Device screens are hidden in the DAS and Simple profiles, so leaving the
         // backend button there would mean the one thing a stuck user needs is in the
         // one place they cannot get to.
-        item("Privileged backend", Backend.summary(a), false, new Runnable() {
-            @Override public void run() {
-                Backend.show(a, 4242, new Runnable() {
-                    @Override public void run() {
-                        try { setStatus(Shell.get(a).backendShort()); }
-                        catch (Throwable ignored) { }
-                    }
-                });
-            }
-        });
-        screen("Sync", "Send and retrieve the survey between devices", SyncActivity.class);
-        screen("Settings", "Skin, privacy, retention, export", SettingsActivity.class);
-        screen("About", "Version, credits and what leaves this phone", AboutActivity.class);
-        screen("Log", "What the app did, and checking for an update", LogActivity.class);
+        if (backendHit) {
+            item("Privileged backend", Backend.summary(a), false, new Runnable() {
+                @Override public void run() {
+                    Backend.show(a, 4242, new Runnable() {
+                        @Override public void run() {
+                            try { setStatus(Shell.get(a).backendShort()); }
+                            catch (Throwable ignored) { }
+                        }
+                    });
+                }
+            });
+        }
+        for (Object[] f : footer) {
+            screen((String) f[0], (String) f[1], (Class<?>) f[2]);
+        }
     }
 
     /**

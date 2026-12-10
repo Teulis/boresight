@@ -303,10 +303,28 @@ public final class Agg {
      *
      * Brackets are counted rather than matched with a regex, because mContextIds is
      * itself a bracketed list and a greedy or lazy match lands in the wrong place.
-     * There is one of these per SIM slot, so the richest one wins: an idle slot
-     * reports an empty list and would otherwise overwrite a real answer.
      */
     public static List<Cc> parsePhysicalChannels(String dump) {
+        return parsePhysicalChannels(dump, -1);
+    }
+
+    /**
+     * The same, told which SIM slot the answer should come from.
+     *
+     * The dump holds one block per slot, under a "Phone Id=N" heading. The first
+     * version took whichever block had the most carriers, which is right only because
+     * an idle slot reports an empty list. On a phone with two SIMs in service that
+     * reasoning fails: the slot with more component carriers wins whether or not it is
+     * the one carrying data, so the signal page would report the other SIM's band, PCI
+     * and bandwidth as the serving cell's. This handset is DSDS with two slots, so it
+     * is a question of when a second SIM goes in, not whether.
+     *
+     * @param preferPhoneId the slot to believe, or -1 for no preference. An unmatched
+     *                      or empty preferred slot falls back to the richest block,
+     *                      because a wrong number is worse than an old one but no
+     *                      number at all is worse than both.
+     */
+    public static List<Cc> parsePhysicalChannels(String dump, int preferPhoneId) {
         List<Cc> best = new ArrayList<>();
         if (dump == null) return best;
 
@@ -323,11 +341,36 @@ public final class Agg {
             }
             if (depth == 0) {
                 List<Cc> here = parseConfigList(dump.substring(open, i - 1));
+                if (!here.isEmpty() && preferPhoneId >= 0
+                        && phoneIdOf(dump, at) == preferPhoneId) {
+                    return here;                       // the slot that was asked for
+                }
                 if (here.size() > best.size()) best = here;
             }
             at = dump.indexOf(key, i);
         }
         return best;
+    }
+
+    /**
+     * Which slot's section an offset falls in.
+     *
+     * Only the "Phone Id=" section heading is trusted. The dump also carries a history
+     * of notifications further down, each mentioning a phoneId of its own, and the
+     * nearest of those preceding a block is frequently not the block's own slot.
+     */
+    static int phoneIdOf(String dump, int at) {
+        int p = dump.lastIndexOf("Phone Id=", at);
+        if (p < 0) return -1;
+        int i = p + "Phone Id=".length();
+        int j = i;
+        while (j < dump.length() && Character.isDigit(dump.charAt(j))) j++;
+        if (j == i) return -1;
+        try {
+            return Integer.parseInt(dump.substring(i, j));
+        } catch (NumberFormatException e) {
+            return -1;
+        }
     }
 
     /** The inside of one mPhysicalChannelConfigs list: zero or more {...} blocks. */

@@ -60,6 +60,33 @@ public class SyncActivity extends Screen {
              + "every point.");
 
         java.util.List<String> held = Sync.heldBack(this);
+
+        // The same rule the recorder uses to drop riders, applied to what is already in
+        // the store. Rows collected before that filter existed are still here: a drive
+        // from this phone has the car's own hotspot at 131 km and a Flipper at 82 km,
+        // both ticked, both one tap from being handed to somebody else.
+        //
+        // They are flagged rather than unticked. Changing what a bundle contains is the
+        // user's decision and this list is remembered, so a silent default would quietly
+        // drop data from every future bundle without anyone having asked.
+        final java.util.List<String> riders = new java.util.ArrayList<>();
+        for (Store.Rider r : seen) {
+            if (Noise.travelsWithYou(r.spanM, r.rows)) riders.add(r.name);
+        }
+        int stillShared = 0;
+        for (String n : riders) {
+            boolean isHeld = false;
+            for (String h : held) if (h.equalsIgnoreCase(n)) { isHeld = true; break; }
+            if (!isHeld) stillShared++;
+        }
+
+        if (stillShared > 0) {
+            s.text(stillShared + (stillShared == 1 ? " of these moved" : " of these moved")
+                 + " with the phone for more than three kilometres, which is what the "
+                 + "recorder calls a rider: something in the vehicle rather than a place "
+                 + "you passed. They are marked below and still ticked.");
+        }
+
         for (Store.Rider r : seen) {
             boolean on = true;
             for (String h : held) if (h.equalsIgnoreCase(r.name)) { on = false; break; }
@@ -67,12 +94,24 @@ public class SyncActivity extends Screen {
                     + (r.spanM > 1000
                         ? String.format(java.util.Locale.US, "   ·   %.0f km of road",
                                         r.spanM / 1000)
-                        : "");
+                        : "")
+                    + (Noise.travelsWithYou(r.spanM, r.rows) ? "   ·   rode with you" : "");
             final String name = r.name;
             s.pick(r.name, note, on, new Sheet.OnPick() {
                 @Override public void picked(boolean on) {
                     Sync.hold(SyncActivity.this, name, !on);
                     paintHeld();
+                }
+            });
+        }
+
+        if (stillShared > 0) {
+            s.action("Hold back the " + stillShared + " that rode with you", true,
+                    new Runnable() {
+                @Override public void run() {
+                    for (String n : riders) Sync.hold(SyncActivity.this, n, true);
+                    paintHeld();
+                    chooseShared();
                 }
             });
         }

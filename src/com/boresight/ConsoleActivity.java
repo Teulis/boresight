@@ -26,6 +26,13 @@ import java.util.List;
  * was no session to speak of. {@link Term} keeps one {@code sh} alive for as long as
  * the screen is open, and this is the glass in front of it.
  *
+ * It is also where the network tools live now. Android has no traceroute and no port
+ * scanner, so {@link Builtin} intercepts a few command names and runs the Java
+ * implementations in {@link Net} against the same scrollback. The Net tools screen is
+ * still there for the graph, and SSH stays a screen of its own — a remote session wants
+ * its own keys, its own host-key prompt and its own scrollback, and folding it in here
+ * would mean one of them pretending to be the other.
+ *
  * The layout follows from that. The scrollback takes most of the height, the prompt and
  * the caret sit directly beneath it, and everything that is not typing — the snippets,
  * the capability probe, the backend switch — has moved behind a button. A terminal with
@@ -55,6 +62,18 @@ public class ConsoleActivity extends Screen {
     /** Pending output, flushed on a timer so a chatty command cannot stall the UI. */
     private final StringBuilder pending = new StringBuilder();
     private boolean flushQueued;
+
+    /**
+     * The built-ins run on their own thread, not in the shell.
+     *
+     * Which means Restart is the wrong thing to offer while one is going: killing the
+     * shell would not stop a scan that is not in it. The button says Stop instead and
+     * sets this flag, which every probe checks between steps.
+     */
+    private java.util.concurrent.ExecutorService builtins;
+    private final java.util.concurrent.atomic.AtomicBoolean stopBuiltin =
+            new java.util.concurrent.atomic.AtomicBoolean(false);
+    private volatile boolean builtinRunning;
 
     /** Things that work on any uid, worth having a tap away. */
     private static final String[][] PALETTE = {
@@ -173,11 +192,24 @@ public class ConsoleActivity extends Screen {
         smallAction(row, "Snippets", new Runnable() {
             @Override public void run() { snippets(); }
         });
-        stopButton = smallAction(row, "Restart", new Runnable() {
-            @Override public void run() { restart(true); }
+        smallAction(row, "Tools", new Runnable() {
+            @Override public void run() { tools(); }
         });
 
         LinearLayout row2 = actionRow(pane);
+        stopButton = smallAction(row2, "Restart", new Runnable() {
+            @Override public void run() {
+                // Stop what is actually running. A built-in is not in the shell, so
+                // restarting the shell would leave it going and look like the button
+                // did nothing.
+                if (builtinRunning) {
+                    stopBuiltin.set(true);
+                    append("-- stopping --\n");
+                } else {
+                    restart(true);
+                }
+            }
+        });
         smallAction(row2, "Clear", new Runnable() {
             @Override public void run() {
                 buffer.setLength(0);
@@ -200,9 +232,6 @@ public class ConsoleActivity extends Screen {
                 });
             }
         });
-        smallAction(row2, "What works", new Runnable() {
-            @Override public void run() { capabilities(); }
-        });
 
         hint(pane, "One shell, kept open — cd and shell variables persist, which they "
                  + "did not when every command ran on its own. There is no "
@@ -211,6 +240,10 @@ public class ConsoleActivity extends Screen {
                  + "does. Restart kills the shell and starts another: without a pty "
                  + "there is no way to send an interrupt, so a hung command costs you "
                  + "the session rather than just itself.");
+        hint(pane, "trace, scan and facts are the app's own, not the shell's — Android "
+                 + "ships no traceroute and no port scanner. Type help for the list, or "
+                 + "use Tools to fill one in. ping is the system binary and takes its "
+                 + "usual flags.");
 
         restart(false);
     }
@@ -218,6 +251,10 @@ public class ConsoleActivity extends Screen {
     @Override protected void onDestroy() {
         super.onDestroy();
         term.stop();
+        // A scan holds sixty-odd sockets open. Leaving them to a thread pool nobody
+        // owns any more is how an app keeps working after its screen is gone.
+        stopBuiltin.set(true);
+        if (builtins != null) builtins.shutdownNow();
     }
 
     // ------------------------------------------------------------------ session
@@ -260,7 +297,25 @@ public class ConsoleActivity extends Screen {
     }
 
     private void setBusy(boolean b) {
-        if (stopButton != null) stopButton.setText(b ? "Restart •" : "Restart");
+        shellBusy = b;
+        paintStopButton();
+    }
+
+    private boolean shellBusy;
+    private volatile String runningName = "";
+
+    /**
+     * The one control that has to stay honest about what it does.
+     *
+     * While a built-in is running it is the only way to stop it, and it does not restart
+     * the shell. While the shell is busy it still restarts, because without a pty there
+     * is nothing gentler to send. Labelling both "Restart" made the first case look like
+     * it had failed.
+     */
+    private void paintStopButton() {
+        if (stopButton == null) return;
+        if (builtinRunning) stopButton.setText("Stop •");
+        else stopButton.setText(shellBusy ? "Restart •" : "Restart");
     }
 
     private void paintPrompt() {
@@ -293,7 +348,12 @@ public class ConsoleActivity extends Screen {
             append(promptLabel.getText() + " \n");
             return;
         }
-        if (!term.alive()) {
+        if (builtinRunning) {
+            append("-- " + runningName + " is still running; press Stop --\n");
+            return;
+        }
+        // A built-in does not need the shell, so a dead shell is no reason to refuse it.
+        if (!term.alive() && !Builtin.handles(typed)) {
             append("-- no shell; press Restart --\n");
             return;
         }
@@ -317,6 +377,13 @@ public class ConsoleActivity extends Screen {
         continued.setLength(0);
         history.add(whole);
         historyAt = history.size();
+
+        if (Builtin.handles(whole)) {
+            runBuiltin(whole);
+            keepFocus();
+            return;
+        }
+
         setBusy(true);
         term.send(whole);
         // setTextIsSelectable(true) on the scrollback makes it focusable in touch
@@ -365,6 +432,150 @@ public class ConsoleActivity extends Screen {
         input.setSelection(s.length());
     }
 
+    // ------------------------------------------------------------------ built-ins
+
+    /**
+     * Run one of the app's own commands, writing into the same scrollback.
+     *
+     * The output goes through {@link #queue} exactly as the shell's does, so a scan that
+     * finds forty open ports in a second cannot flood the main thread any more than
+     * logcat can. {@code tools} is handled here rather than in {@link Builtin} because
+     * it opens a sheet, which is a screen's job.
+     */
+    private void runBuiltin(final String line) {
+        final Builtin.Cmd cmd = Builtin.parse(line);
+
+        if ("tools".equals(cmd.name) && cmd.error == null) {
+            tools();
+            paintPrompt();
+            return;
+        }
+
+        if (builtins == null || builtins.isShutdown()) {
+            builtins = java.util.concurrent.Executors.newSingleThreadExecutor();
+        }
+        stopBuiltin.set(false);
+        builtinRunning = true;
+        runningName = cmd.name;
+        paintStopButton();
+
+        final Net.Sink sink = new Net.Sink() {
+            @Override public void line(String s) { queue(s + "\n"); }
+            @Override public void summary(String s) {
+                if (s != null && !s.isEmpty()) queue(s + "\n");
+            }
+            @Override public boolean cancelled() { return stopBuiltin.get(); }
+        };
+
+        builtins.execute(new Runnable() {
+            @Override public void run() {
+                try {
+                    Builtin.run(ConsoleActivity.this, cmd, sink);
+                } catch (Throwable t) {
+                    sink.line("error: " + t);
+                } finally {
+                    if (stopBuiltin.get()) sink.line("-- stopped --");
+                    ui.post(new Runnable() {
+                        @Override public void run() {
+                            builtinRunning = false;
+                            runningName = "";
+                            flush();
+                            paintPrompt();
+                            paintStopButton();
+                        }
+                    });
+                }
+            }
+        });
+    }
+
+    /**
+     * The popout for the tools that need a target typed.
+     *
+     * It composes a command and submits it rather than running anything itself, so what
+     * happened is on the screen and in the history. A sheet that quietly did the work
+     * would leave you unable to repeat it with the up arrow.
+     */
+    private void tools() {
+        Sheet s = Sheet.of(this, "Tools")
+                .text("The app's own commands, for what Android has no binary for. "
+                    + "Each one fills in the command line, so you can see it and run "
+                    + "it again.");
+
+        s.choice("Traceroute", "trace <host> — one ping per hop, TTL pinned",
+                false, new Runnable() {
+            @Override public void run() { askHost("Traceroute", "trace ", ""); }
+        });
+        s.choice("Scan top ports", "scan <host> — the " + Net.TOP_PORTS.length
+                + " worth trying first", false, new Runnable() {
+            @Override public void run() { askHost("Scan top ports", "scan ", ""); }
+        });
+        s.choice("Scan a range", "scan <host> 1-1024 — up to "
+                + Builtin.MAX_PORTS + " ports", false, new Runnable() {
+            @Override public void run() { askHost("Scan a range", "scan ", " 1-1024"); }
+        });
+        s.choice("Link facts", "facts — addresses, MTU, NAT64, 464XLAT",
+                false, new Runnable() {
+            @Override public void run() { runNow("facts"); }
+        });
+        s.choice("Ping", "the system binary, with its own flags",
+                false, new Runnable() {
+            @Override public void run() { askHost("Ping", "ping -c 10 ", ""); }
+        });
+
+        s.rule();
+        s.choice("Round-trip graph", "the Net tools screen, which plots the jitter",
+                false, new Runnable() {
+            @Override public void run() {
+                startActivity(new android.content.Intent(
+                        ConsoleActivity.this, NetToolsActivity.class));
+            }
+        });
+        s.choice("SSH", "a remote session, with its own keys and host-key check",
+                false, new Runnable() {
+            @Override public void run() {
+                startActivity(new android.content.Intent(
+                        ConsoleActivity.this, SshActivity.class));
+            }
+        });
+        s.choice("What this device allows", "probe which commands this build permits",
+                false, new Runnable() {
+            @Override public void run() { capabilities(); }
+        });
+        s.choice("Commands", "the built-in list, printed to the scrollback",
+                false, new Runnable() {
+            @Override public void run() { runNow("help"); }
+        });
+        s.close("Close");
+        s.show();
+    }
+
+    /**
+     * Ask for a host, then put the whole command on the line.
+     *
+     * Prefilled with the gateway only off mobile data, for the reason the Net tools
+     * screen gives: on cellular that gateway is the carrier's, and a target the user did
+     * not type is the wrong thing to aim a probe at.
+     */
+    private void askHost(String title, final String prefix, final String suffix) {
+        String fill = Net.onCellular(this) ? "" : Net.gateway(this);
+        final Sheet s = Sheet.of(this, title);
+        s.text(Net.onCellular(this)
+                ? "On mobile data nothing is prefilled: the default gateway belongs to "
+                + "the carrier. Type what you mean to probe."
+                : "Prefilled with this link's gateway.");
+        s.input("host or IP", fill, 1);
+        s.action("Run", true, new Runnable() {
+            @Override public void run() {
+                String host = s.typed().trim();
+                if (host.isEmpty()) { toast("Enter a target"); return; }
+                runNow(prefix + host + suffix);
+            }
+        });
+        s.close("Cancel");
+        s.show();
+    }
+
     // ------------------------------------------------------------------ output
 
     /**
@@ -376,8 +587,20 @@ public class ConsoleActivity extends Screen {
      * matters when something is flooding.
      */
     private void queue(String text) {
+        // Programs do not know there is no terminal here and emit colour and cursor
+        // control regardless. Unhandled, those render as literal rubbish: clear printed
+        // "[2J[H" and left the scrollback where it was, which reads as a failed command.
+        boolean wantsClear = Ansi.asksForClear(text);
+        String clean = Ansi.strip(text);
+
         synchronized (pending) {
-            pending.append(text);
+            if (wantsClear) {
+                // Anything still waiting to be painted was printed before the clear and
+                // has just been erased. Dropping it is what the escape asked for.
+                pending.setLength(0);
+                clearRequested = true;
+            }
+            pending.append(clean);
             if (flushQueued) return;
             flushQueued = true;
         }
@@ -386,14 +609,24 @@ public class ConsoleActivity extends Screen {
         }, 60);
     }
 
+    /** Set when output asked for the screen to be cleared; acted on at the next flush. */
+    private boolean clearRequested;
+
     private void flush() {
         String chunk;
+        boolean clear;
         synchronized (pending) {
             flushQueued = false;
-            if (pending.length() == 0) return;
+            clear = clearRequested;
+            clearRequested = false;
             chunk = pending.toString();
             pending.setLength(0);
         }
+        if (clear) {
+            buffer.setLength(0);
+            screenText.setText("");
+        }
+        if (chunk.isEmpty()) return;
         append(chunk);
     }
 

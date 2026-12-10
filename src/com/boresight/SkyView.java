@@ -35,6 +35,12 @@ public class SkyView extends View {
         public float azimuth, elevation, cn0;
         public boolean usedInFix, hasAlmanac, hasEphemeris;
 
+        /** Hz as the receiver reports it, or 0 when it does not. */
+        public float carrierHz;
+
+        /** The signal it is being tracked on — L1, L5, E5a — or "" when unreported. */
+        public String band = "";
+
         /**
          * What to print beside the marker.
          *
@@ -349,5 +355,90 @@ public class SkyView extends View {
             case 7:  return "IRNSS";
             default: return "unknown";
         }
+    }
+
+    /**
+     * Which signal a carrier frequency is, given the constellation that sent it.
+     *
+     * The frequency alone is not enough: 1575.42 MHz is GPS L1, Galileo E1 and BeiDou
+     * B1C, three different signals sharing one centre. So the constellation has to come
+     * in with it.
+     *
+     * Worth reading at all because a dual-frequency receiver's entire advantage is the
+     * second band, and whether it is being used right now is not a property of the
+     * phone. L5 and its siblings sit in a protected aeronautical allocation, are wider,
+     * and — the part that matters here — multipath off a building or a mast arrives
+     * differently on them than on L1, which is what lets the receiver recognise and
+     * discard it. Under tree cover or against a wall the lower band is what drops
+     * first, so a phone that advertises dual-band can be tracking nothing on it. Those
+     * two situations produce very different position error and until this was read
+     * there was no way to tell them apart.
+     *
+     * Tolerances are generous because the value arrives as a float from the HAL.
+     * GLONASS needs the widest by far: it is FDMA, so each satellite transmits on its
+     * own channel either side of the nominal centre rather than sharing one frequency.
+     */
+    public static String bandOf(int constellation, float hz) {
+        if (!(hz > 0)) return "";
+        float mhz = hz / 1e6f;
+        switch (constellation) {
+            case 1:                                       // GPS
+            case 4:                                       // QZSS
+                if (near(mhz, 1575.42f, 2)) return "L1";
+                if (near(mhz, 1227.60f, 2)) return "L2";
+                if (near(mhz, 1176.45f, 2)) return "L5";
+                break;
+            case 2:                                       // SBAS
+                if (near(mhz, 1575.42f, 2)) return "L1";
+                if (near(mhz, 1176.45f, 2)) return "L5";
+                break;
+            case 3:                                       // GLONASS, FDMA
+                if (near(mhz, 1602f, 9)) return "G1";
+                if (near(mhz, 1246f, 7)) return "G2";
+                if (near(mhz, 1202.025f, 2)) return "G3";
+                break;
+            case 5:                                       // BeiDou
+                if (near(mhz, 1561.098f, 2)) return "B1I";
+                if (near(mhz, 1575.42f, 2)) return "B1C";
+                if (near(mhz, 1207.14f, 2)) return "B2I";
+                if (near(mhz, 1176.45f, 2)) return "B2a";
+                if (near(mhz, 1268.52f, 2)) return "B3";
+                break;
+            case 6:                                       // Galileo
+                if (near(mhz, 1575.42f, 2)) return "E1";
+                if (near(mhz, 1176.45f, 2)) return "E5a";
+                if (near(mhz, 1207.14f, 2)) return "E5b";
+                if (near(mhz, 1191.795f, 2)) return "E5";
+                if (near(mhz, 1278.75f, 2)) return "E6";
+                break;
+            case 7:                                       // IRNSS / NavIC
+                if (near(mhz, 1176.45f, 2)) return "L5";
+                if (near(mhz, 2492.028f, 3)) return "S";
+                break;
+            default:
+                break;
+        }
+        // Unrecognised is not unknown: the number itself is still a fact worth showing.
+        return Math.round(mhz) + " MHz";
+    }
+
+    /**
+     * Whether a carrier sits in the lower GNSS block, 1164–1215 MHz.
+     *
+     * That is the ARNS allocation holding L5, E5a, B2a and NavIC L5 — the band whose
+     * presence is what "dual-frequency" is actually claiming. Defined by the allocation
+     * rather than by listing signal names so a system this code has never heard of
+     * still counts correctly.
+     */
+    public static boolean lowerBand(float hz) {
+        // Compared in Hz, not MHz. Float spacing at a gigahertz is 128 Hz, so 1215e6f
+        // is really 1215000064 — divide it by 1e6 first and the upper edge of the
+        // allocation lands just outside its own boundary. Against the same literal the
+        // comparison is exact.
+        return hz >= 1164e6f && hz <= 1215e6f;
+    }
+
+    private static boolean near(float v, float centre, float tol) {
+        return Math.abs(v - centre) <= tol;
     }
 }

@@ -47,6 +47,7 @@ public class MapActivity extends Activity {
 
     /** Fixes keyed by cell identity, recomputed off the main thread. */
     private final Map<String, Locate.Fix> fixes = new HashMap<>();
+    private final Map<String, List<Locate.Sector>> fixSectors = new HashMap<>();
     private final Map<String, String> fixLabels = new HashMap<>();
 
     @Override protected void onCreate(Bundle saved) {
@@ -192,8 +193,10 @@ public class MapActivity extends Activity {
                 + map.cacheDir().getAbsolutePath()
                 + "\n\nStored in app files rather than the system cache directory, so "
                 + "Android cannot delete them when storage runs low — a route surveyed "
-                + "once stays readable with no signal. Trimmed to 400 MB, oldest first, "
-                + "after an offline download.");
+                + "once stays readable with no signal. Kept under "
+                + (TileMapView.CACHE_BUDGET / 1048576) + " MB, least recently looked at "
+                + "first — both after an offline download and as you pan, which until "
+                + "now was the case with no bound at all.");
     }
 
     @Override protected void onResume() {
@@ -216,8 +219,12 @@ public class MapActivity extends Activity {
     /** Draw the position marker, and centre on it the first time one arrives. */
     private void showMe(Location l) {
         if (l == null) return;
+        // How old it is matters as much as where it is. Here.best falls back through
+        // network and passive providers, and indoors with the recorder stopped the
+        // newest of those can be from the last drive.
+        long age = l.getTime() > 0 ? System.currentTimeMillis() - l.getTime() : 0;
         map.setMe(l.getLatitude(), l.getLongitude(), l.getAccuracy(),
-                l.hasBearing() ? l.getBearing() : Double.NaN);
+                l.hasBearing() ? l.getBearing() : Double.NaN, Math.max(0, age));
         if (!map.isCentred()) {
             map.centre(l.getLatitude(), l.getLongitude(), Math.max(14, map.zoomLevel()));
         }
@@ -231,7 +238,11 @@ public class MapActivity extends Activity {
 
     @Override public void onBackPressed() {
         if (drawer != null && drawer.isOpen()) { drawer.close(); return; }
-        if (sheet.getVisibility() == View.VISIBLE) { sheet.setVisibility(View.GONE); return; }
+        if (sheet.getVisibility() == View.VISIBLE) {
+            sheet.setVisibility(View.GONE);
+            map.setSelectedFix(null);
+            return;
+        }
         super.onBackPressed();
     }
 
@@ -259,6 +270,7 @@ public class MapActivity extends Activity {
         chipRow.removeAllViews();
         layerChip("Basemap", Prefs.L_TILES, true, skin.inkSecondary);
         layerChip("Towers", "l_towers", true, skin.accent(Skin.CH_ALERT));
+        layerChip("Sectors", "l_sectors", true, skin.accent(Skin.CH_ALERT));
         layerChip("Cells", L_SITES, true, skin.accent(Skin.CH_RSRP));
         layerChip("Serving", Prefs.L_CELLS, true, skin.accent(Skin.CH_RSRP));
         layerChip("Neighbours", Prefs.L_NEIGHBOURS, true, skin.accent(Skin.CH_SINR));
@@ -373,6 +385,7 @@ public class MapActivity extends Activity {
         sheetAction(row, "Close", new Runnable() {
             @Override public void run() {
                 sheet.setVisibility(View.GONE);
+                map.setSelectedFix(null);
                 if (only != null) { only = null; reload(); }
             }
         });
@@ -427,18 +440,28 @@ public class MapActivity extends Activity {
      * 12 bits is the common choice and is what this assumes, so the sector can be wrong
      * on a network that chose differently while the site part stays right.
      */
+    /**
+     * A colour per face of a mast.
+     *
+     * Keyed on the operator's own face number rather than on order of discovery, so the
+     * same sector keeps the same colour between runs and between two masts — face 1 is
+     * always the same hue, which is what makes three overlapping wedges readable.
+     */
+    private static final String[] FACE_CHANNELS = {
+        Skin.CH_POWER, Skin.CH_RSRP, Skin.CH_SINR, Skin.CH_RSRQ,
+        Skin.CH_NEIGH, Skin.CH_FREQ, Skin.CH_SAT, Skin.CH_ALERT,
+    };
+
+    private int faceColour(int face) {
+        return skin.accent(FACE_CHANNELS[Math.max(0, face) % FACE_CHANNELS.length]);
+    }
+
     private String siteLabel(Store.Radio r) {
         String id = r.ident == null ? "" : r.ident;
-        try {
-            if (id.startsWith("lte:")) {
-                long ci = Long.parseLong(id.substring(4));
-                return (ci >> 8) + ":" + (ci & 0xFF);
-            }
-            if (id.startsWith("nr:")) {
-                long nci = Long.parseLong(id.substring(3));
-                return (nci >> 12) + ":" + (nci & 0xFFF);
-            }
-        } catch (NumberFormatException ignored) { }
+        long enb = Site.enbOf(id);
+        if (enb >= 0) return enb + ":" + Site.cellOf(id);
+        long gnb = Site.gnbOf(id);
+        if (gnb >= 0) return gnb + ":" + Site.cellOf(id);
         if (Sampler.has(r.pci)) return "pci " + r.pci;
         return "";
     }
@@ -661,14 +684,49 @@ public class MapActivity extends Activity {
             map.setFixes(null);
             return;
         }
+        final boolean sectorsOn = Prefs.bool(this, "l_sectors", true);
         bg.post(new Runnable() {
             @Override public void run() {
                 final List<TileMapView.Fix> out = new ArrayList<>();
                 fixes.clear();
                 fixLabels.clear();
+                fixSectors.clear();
                 int good = 0, rejected = 0, weak = 0;
-                for (Store.Tally t : store.tallies(Store.KIND_CELL, "COUNT(*) DESC", 120)) {
-                    List<Locate.Point> all = Locate.pointsFor(store, t.ident, 600);
+
+                /*
+                 * Group the identities onto their masts before solving anything.
+                 *
+                 * A site carries three faces and a cell per band on each, so solving per
+                 * identity drew up to a dozen pins for one tower, every one of them from
+                 * a single sector's arc and therefore barely constrained across range.
+                 * Worse, most sightings never reached a solve at all: the network only
+                 * names the cell the phone is camped on, so neighbours arrive as PCI plus
+                 * frequency and became identities of their own. The index recovers those
+                 * from sightings elsewhere in the survey that did carry a name.
+                 */
+                Site.Index ix = store.cellIndex();
+                java.util.Map<String, String> siteOf = store.siteOfIdent(ix);
+                java.util.LinkedHashMap<String, java.util.List<String>> bySite =
+                        new java.util.LinkedHashMap<>();
+                java.util.Map<String, Store.Tally> headline = new java.util.HashMap<>();
+                for (Store.Tally t : store.tallies(Store.KIND_CELL, "COUNT(*) DESC", 600)) {
+                    // A satellite is not a mast and has no position to solve for.
+                    if (Site.satellite(t.carrier, t.ident)) continue;
+                    String key = siteOf.get(t.ident);
+                    if (key == null) key = Site.keyOf(t.ident);
+                    java.util.List<String> group = bySite.get(key);
+                    if (group == null) {
+                        group = new ArrayList<>();
+                        bySite.put(key, group);
+                        headline.put(key, t);         // tallies arrive busiest first
+                    }
+                    group.add(t.ident);
+                }
+
+                for (java.util.Map.Entry<String, java.util.List<String>> e : bySite.entrySet()) {
+                    Store.Tally t = headline.get(e.getKey());
+                    List<Locate.Point> all =
+                            Locate.pointsOf(store.historyOfAny(e.getValue(), 4000), ix);
                     if (all.size() < 3) continue;
 
                     // One identity can cover several physically distinct cells when the
@@ -696,16 +754,40 @@ public class MapActivity extends Activity {
 
                         // Distinct key per group, so two cells sharing a PCI do not
                         // overwrite each other in the detail sheet.
-                        String key = groups.size() > 1 ? t.ident + " #" + part : t.ident;
+                        String key = groups.size() > 1 ? e.getKey() + " #" + part : e.getKey();
                         fixes.put(key, f);
 
                         TileMapView.Fix vf = new TileMapView.Fix();
                         vf.lat = f.lat; vf.lon = f.lon;
                         vf.majorM = f.majorM; vf.minorM = f.minorM;
                         vf.bearingDeg = f.bearingDeg;
+
+                        // Which way each face was heard. Only worth drawing once the
+                        // mast itself is placed well: wedges radiating from a position
+                        // that is a kilometre out are a picture of nothing.
+                        if (sectorsOn && f.majorM < 1500) {
+                            List<Locate.Sector> secs = Locate.sectors(pts, f.lat, f.lon);
+                            if (!secs.isEmpty()) {
+                                fixSectors.put(key, secs);
+                                vf.sectors = new ArrayList<>();
+                                for (Locate.Sector s : secs) {
+                                    TileMapView.Wedge w = new TileMapView.Wedge();
+                                    w.face = s.face;
+                                    w.azimuthDeg = s.azimuthDeg;
+                                    w.spanDeg = s.spanDeg;
+                                    w.reachM = s.reachM;
+                                    w.colour = faceColour(s.face);
+                                    w.label = "S" + s.face
+                                            + (Sampler.has(s.bestDbm)
+                                                ? "  " + s.bestDbm : "");
+                                    vf.sectors.add(w);
+                                }
+                            }
+                        }
                         vf.colour = t.carrier != null ? th.hue(t.carrier)
                                 : skin.accent(Skin.CH_ALERT);
                         String label = (t.carrier != null ? t.carrier : t.tech)
+                                + (Site.isSite(e.getKey()) ? "  " + Site.label(e.getKey()) : "")
                                 + "  " + f.quality + "%";
                         vf.label = label;
                         vf.tag = key;
@@ -758,11 +840,15 @@ public class MapActivity extends Activity {
         sheetIdent = null;
         StringBuilder b = new StringBuilder();
 
+        // Sector wedges belong to the mast you asked about, and only while you are
+        // asking: all of them at once is a wash that hides the map underneath.
+        map.setSelectedFix(tag instanceof String && fixes.containsKey(tag) ? tag : null);
+
         if (tag instanceof String) {                 // a tower estimate
             String ident = (String) tag;
             sheetIdent = ident;
             Locate.Fix f = fixes.get(ident);
-            sheetTitle.setText("Estimated tower  ·  " + ident);
+            sheetTitle.setText("Estimated tower  ·  " + Site.label(ident));
             if (f != null) {
                 b.append("method    ").append(f.method).append('\n');
                 b.append("quality   ").append(f.quality).append(" of 100\n");
@@ -785,6 +871,25 @@ public class MapActivity extends Activity {
                      .append(String.format(java.util.Locale.US, "%.0f dBm EIRP, n=%.2f",
                              f.eirpDbm, f.exponent)).append('\n');
                 }
+                List<Locate.Sector> secs = fixSectors.get(ident);
+                if (secs != null && !secs.isEmpty()) {
+                    b.append('\n');
+                    for (Locate.Sector s : secs) {
+                        b.append("sector ").append(s.face).append("   ")
+                         .append(Math.round(s.azimuthDeg)).append("° ")
+                         .append(Locate.compass(s.azimuthDeg))
+                         .append("   reach ").append(TileMapView.fmtDistance(s.reachM))
+                         .append("   ").append(s.count).append(" seen");
+                        if (Sampler.has(s.bestDbm)) {
+                            b.append("   best ").append(s.bestDbm).append(" dBm");
+                        }
+                        b.append('\n');
+                    }
+                    b.append("Those bearings are where each face was heard from, not the "
+                           + "antenna's own azimuth. Drive it from another road to "
+                           + "tighten them.\n");
+                }
+
                 Location me = MonitorService.lastFix();
                 if (me != null) {
                     double d = Locate.distanceM(me.getLatitude(), me.getLongitude(),
@@ -828,7 +933,9 @@ public class MapActivity extends Activity {
                  .append(" bearing ").append(Math.round(br)).append("° ")
                  .append(Locate.compass(br)).append('\n');
             }
-            Locate.Fix f = fixes.get(r.ident);
+            // The estimate is keyed by mast, not by cell, so look it up that way first.
+            Locate.Fix f = fixes.get(Site.keyOf(r.ident));
+            if (f == null) f = fixes.get(r.ident);
             if (f != null) {
                 b.append("\nTower estimate ").append(Math.round(f.majorM)).append(" m, ")
                  .append("quality ").append(f.quality).append(" of 100\n");

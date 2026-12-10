@@ -34,6 +34,7 @@ public final class Perms {
         all.add(Manifest.permission.READ_PHONE_STATE);
         all.add(Manifest.permission.ACCESS_FINE_LOCATION);
         all.add(Manifest.permission.ACCESS_COARSE_LOCATION);
+        all.add(Manifest.permission.ACTIVITY_RECOGNITION);
         if (Build.VERSION.SDK_INT >= 31) {
             all.add(Manifest.permission.BLUETOOTH_SCAN);
         }
@@ -79,6 +80,7 @@ public final class Perms {
         if (Manifest.permission.READ_PHONE_STATE.equals(p))     return "Phone state";
         if (Manifest.permission.ACCESS_FINE_LOCATION.equals(p))  return "Precise location";
         if (Manifest.permission.ACCESS_COARSE_LOCATION.equals(p)) return "Approximate location";
+        if (Manifest.permission.ACTIVITY_RECOGNITION.equals(p))  return "Step counter";
         if (Build.VERSION.SDK_INT >= 31
                 && Manifest.permission.BLUETOOTH_SCAN.equals(p)) return "Bluetooth scan";
         if (Build.VERSION.SDK_INT >= 33) {
@@ -102,6 +104,14 @@ public final class Perms {
         }
         if (Manifest.permission.ACCESS_COARSE_LOCATION.equals(p)) {
             return "Asked alongside precise location because the platform pairs them.";
+        }
+        if (Manifest.permission.ACTIVITY_RECOGNITION.equals(p)) {
+            return "The step detector and step counter. Android puts them behind this "
+                 + "permission, so without it they are the two sensors the Sensors "
+                 + "screen has to report as locked. They matter indoors, where a walk "
+                 + "test happens and the satellites do not reach. Steps are counted on "
+                 + "the phone and go nowhere; no activity type is inferred and nothing "
+                 + "is uploaded.";
         }
         if (Build.VERSION.SDK_INT >= 31
                 && Manifest.permission.BLUETOOTH_SCAN.equals(p)) {
